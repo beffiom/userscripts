@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# trash — files and folders into a trash folder instead of deleted: put back where they were, or emptied for good.
+# Each entry's original path and when it was trashed are kept in TRASH/.info/NAME. Entries without one (vifm's own,
+# 000_name) are restored into the current folder.
+
+# ----------------------------------------------------------------- settings ---
+TRASH="${TRASH_DIR:-$HOME/.trash}"
+
+usage="trash — move files and folders to $TRASH instead of deleting them
+  trash [-y] FILE|DIRECTORY…  into the trash (their path and the time kept; asks y/N first at a terminal, -y doesn't)
+  trash list               what's in it: name, when, where from
+  trash stats              what's in it by size, largest first, and the total
+  trash restore [NAME…]    back where they were (none named: pick in fzf, TAB marks several; you see the list, confirm twice)
+  trash empty              deletes everything in it for good (you see what, confirm twice)"
+set -uo pipefail
+info="$TRASH/.info"
+die() { printf 'trash: %s\n' "$*" >&2; exit 1; }
+confirm() {  # asked twice: y/N, then the word typed out
+	local a
+	read -rp "Proceed with $1? [y/N] " a && [[ ${a,,} == y ]] || return 1
+	read -rp "FINAL WARNING: type '$1' to continue: " a && [[ $a == "$1" ]]
+}
+entries() { find "$TRASH" -mindepth 1 -maxdepth 1 ! -name .info -printf '%f\n' 2>/dev/null | sort; }
+from() { [[ -f $info/$1 ]] && sed -n 1p "$info/$1" || echo "$PWD/$1"; }  # where it goes back to
+when() { [[ -f $info/$1 ]] && sed -n 2p "$info/$1" || date -r "$TRASH/$1" '+%F %T'; }
+[[ $TRASH == / || $TRASH == "$HOME" || -z $TRASH ]] && die "TRASH is $TRASH: set it to a folder of its own"
+
+case "${1:-}" in
+"" | -h | --help | help) echo "$usage"; [[ -n ${1:-} ]] ;;
+list)
+	entries | while IFS= read -r n; do printf '%s\t%s\t%s\n' "$n" "$(when "$n")" "$(from "$n")"; done | column -ts $'\t' ;;
+stats)
+	entries | while IFS= read -r n; do printf '%s\t%s\n' "$(du -sb -- "$TRASH/$n" | cut -f1)" "$n"; done | sort -rn |
+		awk -F'\t' 'function h(b, u) { u = "B"; if (b >= 1024) { b /= 1024; u = "K" } if (b >= 1024) { b /= 1024; u = "M" } if (b >= 1024) { b /= 1024; u = "G" }
+			if (b >= 1024) { b /= 1024; u = "T" } return u == "B" ? sprintf("%d B", b) : sprintf("%.1f %s", b, u) }
+			{ t += $1; n++; printf "%10s  %s\n", h($1), $2 } END { printf "%10s  total, %d entr%s\n", h(t), n, n == 1 ? "y" : "ies" }' ;;
+restore)
+	shift
+	names=("$@")
+	if ((!${#names[@]})); then
+		command -v fzf >/dev/null || die "fzf isn't installed (or name the entries: trash restore NAME…)"
+		mapfile -t names < <(entries | while IFS= read -r n; do printf '%s\t%s  %s\n' "$n" "$(when "$n")" "$(from "$n")"; done |
+			fzf --multi --delimiter='\t' --with-nth=2 --prompt='restore> ' --header='TAB marks several, ENTER restores' | cut -f1)
+	fi
+	((${#names[@]})) || exit 0
+	todo=()
+	for n in "${names[@]}"; do
+		[[ -e $TRASH/$n || -L $TRASH/$n ]] || { echo "  not in the trash: $n"; continue; }
+		to=$(from "$n")
+		if [[ -e $to || -L $to ]]; then echo "  skipped (something is already there): $n → $to"; continue; fi
+		echo "  $n → $to"
+		todo+=("$n")
+	done
+	((${#todo[@]})) || exit 1
+	confirm restore || exit 1
+	for n in "${todo[@]}"; do
+		to=$(from "$n")
+		mkdir -p -- "$(dirname -- "$to")" && mv -n -- "$TRASH/$n" "$to" && rm -f -- "$info/$n" && echo "restored $to"
+	done ;;
+empty)
+	count=$(entries | wc -l)
+	((count)) || { echo "the trash is empty"; exit 0; }
+	entries | sed 's/^/  /'
+	echo "  $count entries, $(du -sh -- "$TRASH" | cut -f1), deleted for good"
+	confirm empty || exit 1
+	find "$TRASH" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && echo "emptied $TRASH" ;;
+*)
+	yes=0
+	[[ $1 == -y ]] && { yes=1; shift; }
+	[[ $1 == -- ]] && shift
+	mkdir -p -- "$info" || die "can't make $info"
+	status=0 todo=()
+	for f in "$@"; do
+		p=$(realpath -s -- "$f" 2>/dev/null)
+		if [[ -z $p || ! (-e $p || -L $p) ]]; then echo "trash: no such file: $f" >&2; status=1; continue; fi
+		case "$p/" in "$TRASH"/* | "$(realpath -s -- "$TRASH")"/*) echo "trash: already in the trash: $f" >&2; status=1; continue ;; esac
+		case "$TRASH/" in "$p"/*) echo "trash: holds the trash itself: $f" >&2; status=1; continue ;; esac
+		todo+=("$p")
+	done
+	((${#todo[@]})) || exit 1
+	if ((!yes)) && [[ -t 0 ]]; then
+		printf '  %s\n' "${todo[@]}"
+		read -rp "Move ${#todo[@]} to the trash? [y/N] " a && [[ ${a,,} == y ]] || exit 1
+	fi
+	for p in "${todo[@]}"; do
+		base=$(basename -- "$p") name=$base i=1
+		while [[ -e $TRASH/$name || -L $TRASH/$name || -e $info/$name ]]; do name="$base ($((++i)))"; done
+		printf '%s\n%s\n' "$p" "$(date '+%F %T')" >"$info/$name"
+		mv -- "$p" "$TRASH/$name" || { rm -f -- "$info/$name"; status=1; }
+	done
+	exit $status ;;
+esac

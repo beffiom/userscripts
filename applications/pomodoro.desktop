@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pomodoro
+GenericName=Timer
+Comment=Start, pause or stop a countdown timer
+Exec=/home/beffiom/.config/userscripts/bin/pomodoro -d
+Icon=/home/beffiom/.config/userscripts/share/icons/pomodoro.png
+Terminal=false
+Categories=Utility;
+Keywords=timer;pomodoro;tea;break;focus;countdown;

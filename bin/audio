@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# audio — output/input devices, volume and mute (pactl: PulseAudio or
+# PipeWire's pulse layer), from the CLI or a vicinae menu.
+set -uo pipefail
+
+usage() {
+    cat <<EOF
+audio — output/input devices, volume and mute
+
+Usage: audio [-d] [COMMAND]
+
+Commands:
+  status                     default output and input (default)
+  outputs | inputs           list devices (* = default)
+  use out|in DEVICE          make DEVICE the default
+  volume [out|in] LEVEL      set volume: 40, +5, -10  (out if omitted)
+  mute [out|in] [toggle|on|off]
+                             mute the default device (out, toggle if omitted)
+
+  DEVICE is a device name, its number from the list, or part of its
+  description (e.g. "usb").
+
+Options:
+  -d                open the vicinae menu
+  -h                show this help
+EOF
+}
+
+MAX_VOLUME=100 # volume is capped here, so "+5" never goes past 100%
+G_OUT=$'\U000F04C3' # nerd-font speaker
+G_IN=$'\U000F036C'  # nerd-font microphone
+G_ON='●'
+
+MENU=0
+
+# ---------------------------------------------------------------- helpers ---
+say() { notify-send -a audio -u low "Audio" "$1"; }
+out() { if ((MENU)); then say "$1"; else printf '%s\n' "$1"; fi; }
+fail() {
+    if ((MENU)); then notify-send -a audio -u normal "Audio" "$1"; else printf 'audio: %s\n' "$1" >&2; fi
+    exit 1
+}
+
+kind() { # out|in (or output/input/sink/source) → sink|source
+    case "${1:-out}" in
+    out | output | outputs | sink) echo sink ;;
+    in | input | inputs | source | mic) echo source ;;
+    *) return 1 ;;
+    esac
+}
+label() { [[ "$1" == sink ]] && echo output || echo input; }
+
+default_of() { pactl "get-default-$1" 2>/dev/null; }
+
+# devices KIND → one TSV line per device: name, description, volume%, mute
+# (monitor sources, which mirror an output, are left out)
+devices() {
+    pactl -f json list "$1"s 2>/dev/null | jq -r '
+        .[] | select((.properties["device.class"] // "") != "monitor")
+        | [ .name,
+            (.description // .name),
+            ((.volume | to_entries[0].value.value_percent // "0%") | rtrimstr("%")),
+            (if .mute then "yes" else "no" end) ]
+        | @tsv'
+}
+
+# info KIND NAME → sets D_DESC, D_VOL, D_MUTE
+info() {
+    local n d v m
+    D_DESC='' D_VOL=0 D_MUTE=no
+    while IFS=$'\t' read -r n d v m; do
+        [[ "$n" == "$2" ]] && {
+            D_DESC=$d D_VOL=$v D_MUTE=$m
+            return 0
+        }
+    done < <(devices "$1")
+    return 1
+}
+
+# resolve KIND QUERY → device name (exact name, list number, or unique
+# case-insensitive part of the description)
+resolve() {
+    local k=$1 q=$2 n d v m i=0 hits=()
+    while IFS=$'\t' read -r n d v m; do
+        i=$((i + 1))
+        if [[ "$n" == "$q" || "$q" == "$i" ]]; then
+            printf '%s' "$n"
+            return 0
+        fi
+        [[ "${d,,}" == *"${q,,}"* ]] && hits+=("$n")
+    done < <(devices "$k")
+    case ${#hits[@]} in
+    1) printf '%s' "${hits[0]}" ;;
+    0) fail "no $(label "$k") matching “$q” (see: audio $(label "$k")s)" ;;
+    *) fail "“$q” matches ${#hits[@]} $(label "$k")s; be more specific" ;;
+    esac
+}
+
+describe() { # KIND NAME → "Description — 40%" or "… — muted"
+    info "$1" "$2" || {
+        echo "none"
+        return
+    }
+    if [[ "$D_MUTE" == yes ]]; then echo "$D_DESC — muted ($D_VOL%)"; else echo "$D_DESC — $D_VOL%"; fi
+}
+
+# --------------------------------------------------------------- commands ---
+cmd_status() {
+    out "Output: $(describe sink "$(default_of sink)")
+Input:  $(describe source "$(default_of source)")"
+}
+
+cmd_list() { # KIND
+    local k=$1 def n d v m i=0 mark
+    def=$(default_of "$k")
+    while IFS=$'\t' read -r n d v m; do
+        i=$((i + 1))
+        mark=' '
+        [[ "$n" == "$def" ]] && mark='*'
+        [[ "$m" == yes ]] && v="muted"
+        [[ "$v" != muted ]] && v="$v%"
+        printf '%s %d  %-6s %s\n' "$mark" "$i" "$v" "$d"
+    done < <(devices "$k")
+}
+
+cmd_use() { # KIND NAME
+    pactl "set-default-$1" "$2" 2>/dev/null || fail "Could not switch $(label "$1")"
+    info "$1" "$2"
+    out "Default $(label "$1"): $D_DESC"
+}
+
+cmd_volume() { # KIND NAME LEVEL
+    local k=$1 n=$2 lvl=$3 cur new
+    info "$k" "$n" || fail "unknown device"
+    cur=$D_VOL
+    case "$lvl" in
+    +[0-9]* | -[0-9]*) new=$((cur + ${lvl//%/})) ;;
+    [0-9]*) new=$((10#${lvl//%/})) ;;
+    *) fail "volume must be a number like 40, +5 or -10" ;;
+    esac
+    ((new < 0)) && new=0
+    ((new > MAX_VOLUME)) && new=$MAX_VOLUME
+    pactl "set-$k-volume" "$n" "$new%" 2>/dev/null || fail "Could not set volume"
+    out "$D_DESC: $new%"
+}
+
+cmd_mute() { # KIND NAME [toggle|on|off]
+    local k=$1 n=$2 how=${3:-toggle} arg
+    case "$how" in toggle) arg=toggle ;; on) arg=1 ;; off) arg=0 ;; *) fail "mute takes toggle, on or off" ;; esac
+    info "$k" "$n"
+    case "$how" in on) D_MUTE=no ;; off) D_MUTE=yes ;; esac # state before the change
+    pactl "set-$k-mute" "$n" "$arg" 2>/dev/null || fail "Could not change mute"
+    if [[ "$D_MUTE" == no ]]; then out "$D_DESC: muted"; else out "$D_DESC: unmuted ($D_VOL%)"; fi
+}
+
+# ------------------------------------------------------------ vicinae menu ---
+# Screens for lib/vmenu.sh: Esc goes back one screen.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+pick() { vm_pick -n "Audio" -p "$1" -s "$2"; } # placeholder, section title
+
+screen_main() {
+    local choice
+    choice=$(printf '%s\n' \
+        "$G_OUT  Output: $(describe sink "$(default_of sink)")" \
+        "$G_IN  Input: $(describe source "$(default_of source)")" |
+        pick "Audio" "Pick output or input") || return "$VM_BACK"
+    case "$choice" in
+    *"Output:"*) vm_go screen_devices sink ;;
+    *"Input:"*) vm_go screen_devices source ;;
+    *) return "$VM_STAY" ;;
+    esac
+}
+
+screen_devices() { # KIND
+    local k=$1 def n d v m mark state row choice glyph
+    local -A row_name=()
+    local rows=()
+    def=$(default_of "$k")
+    [[ "$k" == sink ]] && glyph=$G_OUT || glyph=$G_IN
+    while IFS=$'\t' read -r n d v m; do
+        mark=' '
+        [[ "$n" == "$def" ]] && mark=$G_ON
+        if [[ "$m" == yes ]]; then state="muted"; else state="$v%"; fi
+        row=$(printf '%s %s  %-6s %s' "$mark" "$glyph" "$state" "$d")
+        rows+=("$row")
+        row_name[$row]=$n
+    done < <(devices "$k")
+    ((${#rows[@]})) || fail "No $(label "$k") devices found"
+    choice=$(printf '%s\n' "${rows[@]}" | pick "Pick a device" "$(label "$k" | sed 's/./\U&/') devices ({count})") ||
+        return "$VM_BACK"
+    [[ -n "${row_name[$choice]+x}" ]] || return "$VM_STAY"
+    vm_go screen_device "$k" "${row_name[$choice]}"
+}
+
+screen_device() { # KIND NAME
+    local k=$1 n=$2 entries=() choice
+    info "$k" "$n" || return "$VM_BACK" # device unplugged meanwhile
+    [[ "$n" != "$(default_of "$k")" ]] && entries+=("Use as default $(label "$k")")
+    entries+=("Volume…")
+    if [[ "$D_MUTE" == yes ]]; then entries+=("Unmute"); else entries+=("Mute"); fi
+    choice=$(printf '%s\n' "${entries[@]}" | pick "$D_DESC" "$(describe "$k" "$n")") || return "$VM_BACK"
+    case "$choice" in
+    "Use as default"*) cmd_use "$k" "$n" ;;
+    "Volume…") vm_go screen_volume "$k" "$n" ;;
+    "Mute") cmd_mute "$k" "$n" on ;;
+    "Unmute") cmd_mute "$k" "$n" off ;;
+    *) return "$VM_STAY" ;;
+    esac
+}
+
+screen_volume() { # KIND NAME
+    local choice lvl
+    info "$1" "$2" || return "$VM_BACK"
+    choice=$(for lvl in 100 90 80 70 60 50 40 30 20 10 0; do echo "$lvl%"; done |
+        pick "Pick a level, or type one (0–$MAX_VOLUME)" "$D_DESC — now $D_VOL%") || return "$VM_BACK"
+    lvl=${choice%\%}
+    [[ "$lvl" =~ ^[0-9]+$ ]] || {
+        say "“$choice” isn't a volume (0–$MAX_VOLUME)"
+        return "$VM_STAY"
+    }
+    cmd_volume "$1" "$2" "$lvl"
+}
+
+menu_main() {
+    command -v vicinae >/dev/null || fail "vicinae not found"
+    vm_nav screen_main
+    return 0
+}
+
+# ------------------------------------------------------------------- main ---
+for dep in pactl jq; do command -v "$dep" >/dev/null || fail "$dep not found"; done
+
+args=()
+for a in "$@"; do
+    case $a in
+    -d) MENU=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -[0-9]*) args+=("$a") ;; # "volume -10"
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+if ((MENU)); then
+    menu_main
+    exit 0
+fi
+
+case "${1:-status}" in
+status) cmd_status ;;
+outputs | output | out) cmd_list sink ;;
+inputs | input | in) cmd_list source ;;
+use)
+    k=$(kind "${2:-}") || fail "usage: audio use out|in DEVICE"
+    [[ -n "${3:-}" ]] || fail "usage: audio use out|in DEVICE"
+    name=$(resolve "$k" "$3") || exit 1 # resolve already printed why
+    cmd_use "$k" "$name"
+    ;;
+volume | vol)
+    if k=$(kind "${2:-}" 2>/dev/null) && [[ -n "${2:-}" ]]; then lvl=${3:-}; else k=sink lvl=${2:-}; fi
+    [[ -n "$lvl" ]] || fail "usage: audio volume [out|in] LEVEL"
+    cmd_volume "$k" "$(default_of "$k")" "$lvl"
+    ;;
+mute)
+    if k=$(kind "${2:-}" 2>/dev/null) && [[ -n "${2:-}" ]]; then how=${3:-toggle}; else k=sink how=${2:-toggle}; fi
+    cmd_mute "$k" "$(default_of "$k")" "$how"
+    ;;
+help) usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

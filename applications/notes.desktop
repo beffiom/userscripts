@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Comment=Browse and edit notes
+Exec=/home/beffiom/.config/userscripts/bin/notes -d
+Icon=/home/beffiom/.config/userscripts/share/icons/notes.png
+Terminal=false
+Categories=Utility;
+Keywords=notes;notebook;markdown;

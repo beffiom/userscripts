@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Drives
+Comment=Mount or unmount removable drives
+Exec=/home/beffiom/.config/userscripts/bin/drives -d
+Icon=/home/beffiom/.config/userscripts/share/icons/drives.png
+Terminal=false
+Categories=Utility;
+Keywords=mount;unmount;usb;drive;disk;eject;

@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# screenshot — screenshots on MangoWM (grim + slurp), from the CLI or a vicinae menu.
+set -uo pipefail
+
+SAVE_DIR="$HOME/Photos/screenshots"
+
+usage() {
+    cat <<EOF
+screenshot — take a screenshot
+
+Usage: screenshot [-c] TARGET
+       screenshot -d
+
+Targets:
+  area       select a region with the mouse
+  window     the focused window
+  output     the focused monitor
+
+Options:
+  -c         copy to the clipboard instead of saving
+  -d         choose from a vicinae menu
+  -h         show this help
+
+Screenshots are saved to $SAVE_DIR/screenshot-YYYYmmdd-HHMMSS.png
+EOF
+}
+
+say() { notify-send -a screenshot -u low "$@"; }
+die() {
+    echo "screenshot: $*" >&2
+    say "Screenshot failed" "$*"
+    exit 1
+}
+
+# focused window/monitor come from MangoWM's IPC (the mango counterpart of
+# "hyprctl activewindow")
+focused_client() { mmsg get focusing-client 2>/dev/null; }
+
+focused_output() {
+    local mon
+    mon=$(focused_client | jq -r '.monitor // empty' 2>/dev/null)
+    # no focused window (empty tag): use the monitor under the pointer
+    [[ -n "$mon" ]] || mon=$(mmsg get cursorpos 2>/dev/null | jq -r '.monitor // empty')
+    printf '%s' "$mon"
+}
+
+# capture TARGET DEST — DEST is a file path, or "-" for stdout
+capture() {
+    local target=$1 dest=$2 geom client id mon
+    case "$target" in
+    area)
+        geom=$(slurp 2>/dev/null) || exit 0 # Esc in slurp = cancelled
+        grim -g "$geom" "$dest"
+        ;;
+    window)
+        client=$(focused_client)
+        [[ -n "$client" && "$(jq -r '.id // empty' <<<"$client")" != "" ]] || die "no focused window"
+        # -T captures exactly the window (no borders, even if covered);
+        # fall back to its on-screen geometry if that isn't supported
+        id=$(jq -r '.foreign_toplevel_id // empty' <<<"$client")
+        if [[ -n "$id" ]] && grim -T "$id" "$dest" 2>/dev/null; then
+            return 0
+        fi
+        geom=$(jq -r '"\(.x),\(.y) \(.width)x\(.height)"' <<<"$client")
+        grim -g "$geom" "$dest"
+        ;;
+    output)
+        mon=$(focused_output)
+        if [[ -n "$mon" ]]; then grim -o "$mon" "$dest"; else grim "$dest"; fi
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+    esac
+}
+
+shoot() { # target copy(0|1)
+    local target=$1 copy=$2 file
+    if ((copy)); then
+        capture "$target" - | wl-copy --type image/png || die "capture failed"
+        say "Screenshot copied" "$target → clipboard"
+    else
+        mkdir -p "$SAVE_DIR" || die "cannot create $SAVE_DIR"
+        file="$SAVE_DIR/screenshot-$(date '+%Y%m%d-%H%M%S').png"
+        capture "$target" "$file" || die "capture failed"
+        say -i "$file" "Screenshot saved" "${file/#$HOME/\~}"
+    fi
+}
+
+menu() {
+    local choice target copy=0
+    choice=$(printf '%s\n' \
+        "Area" "Window" "Output" \
+        "Area (copy)" "Window (copy)" "Output (copy)" |
+        vicinae dmenu -n "Screenshot" -p "Take a screenshot" --no-section 2>/dev/null) || exit 0
+    [[ -n "$choice" ]] || exit 0
+    [[ "$choice" == *"(copy)" ]] && copy=1
+    target=$(tr 'A-Z' 'a-z' <<<"${choice%% *}")
+    sleep 0.3 # let the vicinae window close so it isn't in the shot
+    shoot "$target" "$copy"
+}
+
+for dep in grim jq mmsg; do
+    command -v "$dep" >/dev/null || die "$dep not found"
+done
+
+copy=0 use_menu=0 target=''
+for a in "$@"; do
+    case $a in
+    -c | --copy) copy=1 ;;
+    -d) use_menu=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) target=$a ;;
+    esac
+done
+
+if ((use_menu)); then
+    menu
+elif [[ -n "$target" ]]; then
+    shoot "$target" "$copy"
+else
+    usage >&2
+    exit 1
+fi

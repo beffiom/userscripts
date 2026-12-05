@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Sets the background. If given an argument, will set file as background.
+[ ! -z "$1" ] && cp "$1" ~/Photos/wallpaper.png
+pkill 'swaybg'
+nohup swaybg -m fill -i ~/Photos/wallpaper.png &> ~/.cache/nohup.out &
+notify-send -r 2 -u low -i ~/Photos/wallpaper.png "wallpaper updated!"

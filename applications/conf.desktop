@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Config Editor
+Comment=Browse and edit dotfiles
+Exec=/home/beffiom/.config/userscripts/bin/conf -d
+Icon=/home/beffiom/.config/userscripts/share/icons/conf.png
+Terminal=false
+Categories=Utility;
+Keywords=config;dotfiles;settings;edit;

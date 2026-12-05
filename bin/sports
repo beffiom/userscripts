@@ -1,0 +1,245 @@
+#!/usr/bin/env bun
+// sports — highlights from YouTube sports channels, in one list you narrow by sport, league or
+// competitor (team, fighter…); download them like in youtube. Shared parts: lib/media.ts, lib/youtube.ts.
+import * as m from "../lib/media.ts";
+import * as yt from "../lib/youtube.ts";
+
+// ----------------------------------------------------------------- settings ---
+const VIDEO_DIR = `${m.HOME}/Media/Videos/youtube/Sports`;  // downloads go in VIDEO_DIR/sport
+const VIDEO_CMD = "";       // download command (the URL is added); "" = the fish alias ytd
+// one league per line: sport:::league:::@channel:::title filter:::competitors (see the file)
+const SUBSCRIPTIONS = process.env.SPORTS_SUBSCRIPTIONS || `${m.ROOT}/data/sports.txt`;
+const DAYS = Number(process.env.SPORTS_DAYS) || 14;  // how far back each channel is looked through
+const MAX_PAGES = 25;       // at most this many pages (~30 videos each) per channel
+const SCORES = "hide";      // "hide": scores left in titles (2-1, 0 - 4) become • - • ("Team vs Team" never has one)
+const BLUR_THUMBNAIL = ["@LaLiga"];  // channels whose thumbnails show the score: blurred, in the list and as downloads' cover art (needs ImageMagick)
+const THUMBNAIL = "yes";    // "yes": pictures beside videos (kitty/Ghostty, not in tmux)
+// a pitch green on YouTube's dark greys (the keys at the bottom too)
+const COLORS = { accent: "#2bd576", text: "#f1f1f1", muted: "#aaaaaa", surface: "#22302a", line: "#3a4a41", keys: "#2bd576" };
+// a Nerd Font icon per sport (the first word of its name, any case; a line with several: the last that has one); others a trophy
+const ICONS: Record<string, string> = { soccer: "\u{f04b8}", football: "\u{f025d}", basketball: "\u{f0806}", baseball: "\u{f0852}",
+  hockey: "\u{f087a}", combat: "\u{f0b65}", boxing: "\u{f0b65}", mma: "\u{f082c}", tennis: "\u{f0da0}", golf: "\u{f0823}",
+  racing: "\u{f023c}", motorsport: "\u{f023c}", cricket: "\u{f0d6d}", rugby: "\u{f0d99}" };
+Object.assign(m.opts, { name: "sports", pictures: THUMBNAIL === "yes", icon: "", theme: COLORS, marks: { V: "video" } });
+
+// ---------------------------------------------------------- subscriptions ---
+// Matching ignores case, accents and punctuation, on whole words
+const norm = (t: string) => ` ${t.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
+type Who = { name: string; raw: string[]; names: string[] };  // shown as name; matched by any of names
+type League = { sports: string[]; league: string; channel: string; filters: string[]; not: string[]; who: Who[]; lang: string };  // not: !words
+export const leagues = (): League[] => m.records(SUBSCRIPTIONS).map(({ fields: [sport = "", league = "", channel = "", filter = "", who = "", lang = ""] }) => ({
+  sports: sport.split(",").map((x) => x.trim()).filter(Boolean), league, channel, lang: lang || "en", filters: filter.split("|").map((f) => f.trim()).filter((f) => f && !f.startsWith("!")),
+  not: filter.split("|").map((f) => f.trim()).filter((f) => f.startsWith("!")).map((f) => f.slice(1)),
+  who: (who.match(/\{[^}]*\}|[^,]+/g) ?? []).map((w) => w.replace(/[{}]/g, "").split(",").map((x) => x.trim()).filter(Boolean))
+    .filter((raw) => raw.length).map((raw) => ({ raw, names: raw.map(norm), name: raw.reduce((a, b) => (b.length > a.length ? b : a)) })) }));
+
+// ------------------------------------------------------------- highlights ---
+// Each channel's uploads from the last DAYS days; a video is listed under the first of its
+// channel's leagues whose filter its title has (and, if the league names teams/fighters, is a matchup naming one:
+// "A v. B", not a compilation or feature)
+type Hit = { id: string; title: string; age: number; date: string; l: number; who: string[] };
+// A channel's uploads of the last DAYS days, remembered between runs with when each was posted, and how far
+// back the list is complete (from): a run pages until it covers DAYS, then only until it reaches one it has seen
+// (usually the first page), so the rest isn't fetched again
+type Kept = { from: number; items: (yt.Upload & { at: number })[] };
+async function channelUploads(cid: string, hl: string) {  // (titles in the channel's language: its originals)
+  const key = `feed2:${cid}:${hl}`, now = Date.now() / 1000, since = now - DAYS * 86400;
+  const kept: Kept = m.cache.get(key) ?? { from: now, items: [] }, seen = new Set(kept.items.map((u) => u.id)), fresh: Kept["items"] = [];
+  let r = await yt.uploads(cid, undefined, hl), met = false, oldest = now;
+  for (let page = 1; ; page++) {
+    for (const u of r.items) {
+      oldest = Math.min(oldest, now - u.age);
+      if (seen.has(u.id)) met = true;
+      else fresh.push({ ...u, at: now - u.age });
+    }
+    if (!r.token || page >= MAX_PAGES || oldest <= since || (met && kept.from <= since)) break;
+    r = await yt.uploads(cid, r.token, hl);
+  }
+  const items = [...fresh, ...kept.items].filter((u) => u.at >= since);
+  m.cache.put(key, { from: met ? Math.min(kept.from, oldest) : oldest, items });
+  return items.map((u) => ({ ...u, age: now - u.at }));
+}
+// Is this title one of league x's highlights? Its filter (none of its !words), and, if the league names competitors, a
+// matchup ("A v. B") naming one of them: the ones named, else undefined
+export function matches(x: League, title: string) {
+  const t = norm(title);
+  if ((x.filters.length && !x.filters.some((f) => t.includes(norm(f)))) || x.not.some((f) => t.includes(norm(f)))) return;
+  const who = x.who.filter((w) => w.names.some((n) => t.includes(n))).map((w) => w.name);
+  if (x.who.length && (!who.length || !title.split(/[|:]/).some((p) => VS.test(p)))) return;
+  return who;
+}
+async function highlights(L: League[]): Promise<Hit[]> {
+  const channels = m.uniq(L.map((l) => `${l.channel} ${l.lang}`)), hits: Hit[] = [];
+  const lists = await Promise.all(channels.map(async (c) => { const [h, hl] = c.split(" "), cid = await yt.resolve(h); return cid ? channelUploads(cid, hl) : []; }));
+  channels.forEach((h, c) => {
+    for (const u of lists[c]) {
+      for (const [l, x] of L.entries()) {
+        const who = `${x.channel} ${x.lang}` === h ? matches(x, u.title) : undefined;
+        if (who) { hits.push({ ...u, date: "", l, who }); break; }
+      }
+    }
+  });
+  return hits;
+}
+// Every listed video's details and thumbnail, cached (the first run fetches them all)
+async function cacheAll(hits: Hit[]) {
+  const fresh = hits.filter((h) => !m.cache.get(`v:${h.id}`)), L = leagues();
+  if (fresh.length) {
+    let n = 0;
+    console.error(`Caching ${fresh.length} new videos (details and thumbnails; the first run takes a while)…`);
+    await Promise.all(fresh.map(async (h) => {
+      await Promise.all([yt.videos([h.id]), blurs(L[h.l]) ? blurred(h.id) : yt.thumbnail(h.id)]);
+      process.stderr.write(`\r  ${++n} of ${fresh.length}`);
+    }));
+    console.error("");
+  }
+  const vids = await yt.videos(hits.map((h) => h.id));
+  for (const h of hits) h.date = vids[h.id].date;
+  return hits.sort((a, b) => b.date.localeCompare(a.date) || a.age - b.age);  // newest first
+}
+
+// --------------------------------------------------------------- the list ---
+type What = "sport" | "league" | "who";
+const NAMES: Record<What, [string, string]> = { sport: ["Sport", "sports"], league: ["League", "leagues"], who: ["Competitor", "competitors"] };
+const icon = (l: League) =>  // the most specific (last) of its sports that has one
+  l.sports.map((x) => ICONS[x.toLowerCase().split(/\s/)[0]]).filter(Boolean).at(-1) ?? "";
+// The filters are sets (several picked: any of them); empty shows everything
+const any = (picked: string[], has: string[]) => !picked.length || has.some((x) => picked.includes(x));
+const shows = (v: m.View, h: Hit, L: League[]) =>
+  !!L[h.l] && any(v.sport, L[h.l].sports) && any(v.league, [L[h.l].league]) && any(v.who, h.who);
+function set(v: m.View, what: What, xs: string[]) {  // a filter (xs [] clears it); the list follows
+  const L = leagues();
+  if (what === "sport") Object.assign(v, { sport: xs, league: [], who: [] });
+  if (what === "league") Object.assign(v, { league: xs, who: [],  // (the sports picked stay if they have these leagues)
+    sport: v.sport.filter((x: string) => xs.every((lg) => L.some((l) => l.league === lg && l.sports.includes(x)))) });
+  if (what === "who") v.who = xs;
+  Object.assign(v, { ids: v.hits.filter((h: Hit) => shows(v, h, L)).map((h: Hit) => h.id), page: 0, pos: 1,
+    title: ["Sports", ...[v.sport, v.league, v.who].map((x: string[]) => x.join(", "))].filter(Boolean).join(" › ") });
+}
+function choices(v: m.View, what: What) {  // what can be picked, within the other filters
+  const L = leagues().filter((l) => what === "sport" || (any(v.sport, l.sports) && (what === "league" || any(v.league, [l.league]))));
+  return m.uniq(what === "sport" ? L.flatMap((l) => l.sports) : what === "league" ? L.map((l) => l.league) : L.flatMap((l) => l.who.map((w) => w.name)).sort());
+}
+async function choose(s: m.State, what: What) {  // S, L, C: a picker; SPACE marks several
+  const v = s.stack.at(-1)!, all = choices(v, what), [label, plural] = NAMES[what];
+  if (!all.length) return void m.yesNo(label, `No ${plural} to pick here.\nThey're listed in ${m.tilde(SUBSCRIPTIONS)}.`);
+  const xs = m.pick(label, `SPACE marks several, ENTER shows them`, [`All ${plural}`, ...all], true).split("\n").filter(Boolean);
+  if (!xs.length) return;
+  if (xs.includes(`All ${plural}`)) set(v, "sport", []);  // any "All": back to everything
+  else set(v, what, xs);
+  if (!v.ids.length) s.notice = `nothing in the last ${DAYS} days: S, L, C pick again, x shows everything`;
+}
+async function entries(_v: m.View, ids: string[], s: m.State) {  // (the hits: the sports list's, under the marks too)
+  const L = leagues(), byId = new Map((s.stack[0].hits as Hit[]).map((h) => [h.id, h]));
+  return yt.videoEntries(ids, s, {
+    title: (x, cols) => { const h = byId.get(x.id); return m.fit(h ? matchup(h, x, L[h.l]) : x.title, cols); },
+    under: (x) => { const l = L[byId.get(x.id)?.l ?? -1]; return l ? `${icon(l)} ${l.league}` : x.channel; }, length: true,
+    picture: async (id) => (blurs(L[byId.get(id)?.l ?? -1]) ? blurred(id) : yt.thumbnail(id)) });
+}
+const blurs = (l: League | undefined) => !!l && BLUR_THUMBNAIL.some((b) => b.toLowerCase() === l.channel.toLowerCase());
+async function blurred(id: string) {  // the thumbnail blurred (made once, beside it); "" without ImageMagick
+  const file = await yt.thumbnail(id), out = file.replace(/\.jpg$/, ".blur25.jpg");  // (the strength in the name: a change remakes them)
+  if (!(await Bun.file(out).exists())) await m.limited(() => Bun.spawn(["magick", file, "-blur", "0x25", out], { stderr: "ignore" }).exited);
+  return (await Bun.file(out).exists()) ? out : "";
+}
+// A title without the filter's words and the channel's name, parts split by " · " (and its score hidden)
+const phrase = (f: string) => new RegExp(f.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(m.escapeRe).join("[^\\p{L}\\p{N}]+"), "giu");
+function clean(title: string, l: League | undefined, channel: string) {
+  let t = (l?.filters ?? []).reduce((t, f) => t.replace(phrase(f), " "), title);
+  t = t.split("|").map((p) => p.trim().replace(/^[\s:–-]+|[\s:–-]+$/g, "")).filter((p) => p && norm(p) !== norm(channel)).join(" · ");
+  if (SCORES === "hide") t = t.replace(/\b\d{1,3}\s*[-–]\s*\d{1,3}\b/g, "• - •");
+  return t || title;
+}
+
+// --------------------------------------------------------------------- keys ---
+const onList = (v: m.View) => v.kind === "sports", filtered = (v: m.View) => onList(v) && !!(v.sport.length || v.league.length || v.who.length);
+const app: m.App = {
+  markable: () => true,
+  entries,
+  keys: {
+    S: { label: "S sport", dialog: true, when: onList, run: (s) => choose(s, "sport") },
+    L: { label: "L league", dialog: true, when: onList, run: (s) => choose(s, "league") },
+    C: { label: "C competitor", dialog: true, when: onList, run: (s) => choose(s, "who") },
+    x: { label: "x all", when: filtered, run: async (s) => set(s.stack.at(-1)!, "sport", []) },
+    D: { label: "D download", dialog: true, run: download },
+    y: { label: "y copy URL", run: async (s, id) => yt.copied(s, yt.url(id)) },
+    Y: { label: "Y channel URL", run: async (s, id) => yt.copied(s, yt.url((await yt.videos([id]))[id].channelId)) },
+  },
+};
+async function download(s: m.State, id: string) {  // into VIDEO_DIR/(its most specific, last sport), named as listed
+  const L = leagues(), hits = new Map((s.stack[0].hits as Hit[]).map((h) => [h.id, h]));
+  const dir = (v: string) => { const l = L[hits.get(v)?.l ?? -1]; return l ? `${VIDEO_DIR}/${l.sports.at(-1)}` : VIDEO_DIR; };
+  // each one's options: its name; for a blurred league, the blurred thumbnail as cover art in place of
+  // the original (attached once the file is done, a copy without re-encoding)
+  const options = async (v: string) => {
+    const h = hits.get(v)!, o = ["-o", `${fileName(h, (await yt.videos([v]))[v], L[h.l])}.%(ext)s`], blur = blurs(L[h.l]) && (await blurred(v));
+    return blur ? [...o, "--no-embed-thumbnail", "--exec", `after_move:ffmpeg -v error -y -i {} -i ${m.quote(blur)} -map 0 -map 1 -c copy `
+      + "-disposition:v:1 attached_pic {}.cover.mp4 && mv {}.cover.mp4 {}"] : o;
+  };
+  const opts = Object.fromEntries(await Promise.all((s.marks.length ? s.marks.map((x) => x[0]) : [id]).map(async (v) => [v, await options(v)])));
+  return yt.download(s, id, dir, (_kind, v) => [...yt.command(VIDEO_CMD, "ytd"), ...opts[v]]);
+}
+// Team vs Team: the sides from the title's "A v. B", "A vs B" or "A 2 - 1 B" (a side naming one of your teams
+// gets its main name: "Brighton & Hove Albion" is Brighton); the NBA's "HEAT at WIZARDS" stays "Heat at Wizards"; else the title, cleaned
+const VS = /\s+(?:[Vv][Ss]?\.?|\d+\s*[-–]\s*\d+)\s+|(?<=\p{Lu}{2})\s+at\s+(?=\p{Lu}{2})/u;  // "at" only in all-caps titles (the NBA's)
+function matchup(h: Hit, x: yt.Video, l: League | undefined) {
+  const part = h.title.split(/[|:]/).find((p) => VS.test(p)) ?? "";
+  const caps = (t: string) => (t === t.toUpperCase() ? t.toLowerCase().replace(/(^|\s)\p{L}/gu, (c) => c.toUpperCase()) : t);
+  const side = (t: string) => l?.who.find((w) => w.names.some((n) => norm(t).includes(n)))?.name ?? caps(t);
+  const [a, b] = part.split(VS), cut = /[!?;]\s|\p{Extended_Pictographic}/u;  // a side ends at ! ? ; or an emoji (not ".": St. Louis, Jr.)
+  if (b === undefined) return clean(h.title, l, x.channel);
+  const at = / at /.test(part.match(VS)![0]), sides = [a.split(cut).at(-1)!, b.split(cut)[0]].map((t) => t.trim());
+  return at ? sides.map(caps).join(" at ") : sides.map(side).join(" vs ");
+}
+const fileName = (h: Hit, x: yt.Video, l: League | undefined) =>  // [YY-MM-DD] Team vs Team - League (12m)
+  `[${x.date.slice(2)}] ${m.safeName(matchup(h, x, l))}${l ? ` - ${m.safeName(l.league)}` : ""}${x.seconds ? ` (${yt.minutes(x.seconds)})` : ""}`.replaceAll("%", "%%");
+
+// --------------------------------------------------------------------- main ---
+const WHO = ["team", "fighter", "player", "driver", "competitor"];
+const USAGE = `sports — highlights from YouTube sports channels: one list, narrowed by sport, league or competitor
+
+  sports                     everything, newest first
+  sports SPORT               one sport (e.g. sports soccer)
+  sports league LEAGUE       one league (e.g. sports league nba)
+  sports competitor NAME     one team, fighter… (also: team, fighter, player, driver)
+  sports refresh             caches the last ${DAYS} days (each channel's list, every highlight's details and thumbnail)
+
+Looks back ${DAYS} days on each channel in ${m.tilde(SUBSCRIPTIONS)}
+(the first run caches every video it lists, which takes a while).
+
+Keys: S sport · L league · C competitor (each a list to pick from: j/k, SPACE marks several; All shows everything) · x all again ·
+j/k down/up · gg/G top/bottom · h/l pages · / or i filter (ENTER keeps it to move in, ESC clears it) · SPACE or TAB mark a video · D download
+(into ${m.tilde(VIDEO_DIR)}/sport as "[YY-MM-DD] Team vs Team - League (12m)"; you see the list and confirm twice) · 1 your marks ·
+y copy the URL (Y: the channel's) · Q quit. Settings are at the top of ${m.tilde(m.SELF)}.`;
+function find(what: What, query: string, v: m.View) {  // a command-line filter: the choice it names
+  const q = norm(query), all = choices(v, what);
+  const named = (c: string) => (what === "who" ? leagues().flatMap((l) => l.who).filter((w) => w.name === c).flatMap((w) => w.names) : [norm(c)]);
+  const hit = all.find((c) => named(c).includes(q)) ?? all.find((c) => named(c).some((n) => n.includes(q)));
+  return hit ?? m.die(`no ${NAMES[what][0].toLowerCase()} matches "${query}" (${all.join(", ") || "none listed"})`);
+}
+
+// (only when run: a test imports the functions above)
+if (import.meta.main) {
+  const { cmd, rest } = await m.start(app, USAGE, null);
+  if (!VIDEO_CMD.trim() && !Bun.which("fish")) m.die("set VIDEO_CMD at the top of the script (fish isn't installed)");
+  m.checkSubs(SUBSCRIPTIONS, [m.need("sport"), m.need("league"), (x) => (/^@\S+$/.test(x) ? "" : `"${x}" isn't an @channel`), () => "",
+    (x) => (/^[^{}]*(\{[^{}]*\}[^{}]*)*$/.test(x) ? "" : "unmatched braces in the competitors"), m.langCheck], 4);
+  const L = leagues();
+  if (!L.length) m.die(`no leagues in ${m.tilde(SUBSCRIPTIONS)} (one per line: sport:::league:::@channel:::title filter:::teams)`);
+  const looking = () => console.error(`Looking through the last ${DAYS} days on ${m.uniq(L.map((l) => l.channel)).length} channels…`);
+  if (cmd === "refresh") {
+    looking();
+    console.error(`${(await cacheAll(await highlights(L))).length} highlights cached`);
+    process.exit(0);
+  }
+  const sub = cmd.toLowerCase(), what: What | "" = sub === "league" ? "league" : WHO.includes(sub) ? "who" : cmd ? "sport" : "";
+  const query = (what === "sport" ? [cmd, ...rest] : rest).join(" ").trim();
+  if (what && !query) m.die(`${cmd}: name one (sports -h)`);
+  const v: m.View = { kind: "sports", title: "Sports", ids: [], page: 0, paged: true, hits: [], sport: [], league: [], who: [] };
+  if (what) set(v, what, [find(what, query, v)]);  // checked before anything is fetched
+  looking();
+  v.hits = await cacheAll(await highlights(L));
+  set(v, "who", v.who);
+  if (!v.ids.length) m.die(`nothing in the last ${DAYS} days${filtered(v) ? ` for ${v.title.replace("Sports › ", "")}` : ""}`);
+  await m.run(app, v);
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Audio
+Comment=Output and input devices, volume and mute
+Exec=/home/beffiom/.config/userscripts/bin/audio -d
+Icon=/home/beffiom/.config/userscripts/share/icons/audio.png
+Terminal=false
+Categories=Utility;
+Keywords=audio;sound;volume;mute;speaker;microphone;mic;headphones;output;input;

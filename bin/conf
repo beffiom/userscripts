@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# conf: browse and edit the dotfile directories listed in dotfiles.
+#
+# The directory list is read from DOTFILE_PATHS in the dotfiles script
+# (without running it); anything under ~/.local/share is skipped.
+# Every screen lists its top-level entries first (directories, then files),
+# followed by everything below them recursively. Selecting a directory
+# redraws the same view rooted there; selecting a file opens it in nvim.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+SELF="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
+DOT_SYNC_FILE="$SCRIPT_DIR/dotfiles"
+# Left out, as conf is for finding and editing configuration (and binary files, found by their content: unopenable):
+PRUNE_NAMES=(.git __pycache__ node_modules) # folders, anywhere
+PRUNE_PATHS=(                               # folders under ~: downloads and installs (replaced on update), not config
+    .config/userscripts/archive .config/userscripts/fixtures .config/mpv/shaders .config/qt6ct/colors
+    .config/fish/functions/tide)
+SKIP_FILES=(                                # files: written by programs themselves, package manifests, backups, tide
+    fish_variables lazy-lock.json playcounts.tsv history.plist '*.pickle.json' bun.lock package.json '*.bak' '*~' '*tide*')
+
+is_text_file() {
+    local file="$1"
+    [[ ! -s "$file" ]] && return 0
+    grep -Iq . "$file"
+}
+
+# ---- fzf preview pane (called by fzf as: conf __preview PATH) ----
+preview() {
+    local p="$1" bat=""
+    if command -v bat &>/dev/null; then
+        bat=bat
+    elif command -v batcat &>/dev/null; then
+        bat=batcat
+    fi
+    if [[ -d "$p" ]]; then
+        ls -lAh --color=always --group-directories-first -- "$p"
+    elif [[ -f "$p" ]]; then
+        if ! is_text_file "$p"; then
+            file -- "$p" 2>/dev/null || echo "(binary file)"
+        elif [[ -n "$bat" ]]; then
+            "$bat" --color=always --style=numbers --paging=never --line-range=:500 -- "$p"
+        else
+            head -n 500 -- "$p"
+        fi
+    fi
+}
+
+if [[ "${1:-}" == __preview ]]; then
+    preview "${2:-}"
+    exit 0
+fi
+
+usage() {
+    cat <<EOF
+conf — browse and edit your dotfiles
+
+Usage: conf [-d]
+
+  (no options)   fzf picker with a preview; Enter opens the file in nvim here
+Options:
+  -d             vicinae browser: Esc goes up a folder; files open in a new
+                 ghostty tab
+  -h             show this help
+
+Folders come from DOTFILE_PATHS in $DOT_SYNC_FILE (~/.local/share excluded).
+EOF
+}
+
+MODE="fzf"
+for a in "$@"; do
+    case $a in
+    -d | --dmenu) MODE="dmenu" ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+    esac
+done
+
+# ---- read DOTFILE_PATHS from dotfiles ----
+if [[ ! -f "$DOT_SYNC_FILE" ]]; then
+    echo "Error: Could not find dotfiles at $DOT_SYNC_FILE" >&2
+    exit 1
+fi
+
+TARGETS=()
+in_list=0
+while IFS= read -r line; do
+    if ((in_list == 0)); then
+        [[ "$line" =~ ^[[:space:]]*DOTFILE_PATHS=\( ]] && in_list=1
+        continue
+    fi
+    [[ "$line" =~ ^[[:space:]]*\) ]] && break
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*\"([^\"]+)\" || "$line" =~ ^[[:space:]]*\'([^\']+)\' ||
+        "$line" =~ ^[[:space:]]*([^[:space:]#\"\']+) ]]; then
+        rel="${BASH_REMATCH[1]}"
+        rel="${rel#./}"
+        rel="${rel%/}"
+        [[ -z "$rel" ]] && continue
+        [[ "$rel" == .local/share || "$rel" == .local/share/* ]] && continue
+        TARGETS+=("$HOME/$rel")
+    fi
+done <"$DOT_SYNC_FILE"
+
+if ((${#TARGETS[@]} == 0)); then
+    echo "Error: No DOTFILE_PATHS found in $DOT_SYNC_FILE" >&2
+    exit 1
+fi
+
+# ---- list building ----
+# A screen's list: lines of "absolute path<TAB>what the picker shows", in order. Each is cached (cache/conf/), shown
+# from there at once and built again in the background for next time (a new or deleted file shows the time after).
+CACHE_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)/cache" # (rebuildable caches, not config: never listed)
+CACHE_DIR="$CACHE_ROOT/conf"
+
+# Everything below $1 as "relpath<TAB>type" (d: a directory), sorted by path (NUL-separated), without what's left
+# out above
+walk() {
+    local -a prune=(-path "$CACHE_ROOT") skip=()
+    local n
+    for n in "${PRUNE_NAMES[@]}"; do prune+=(-o -name "$n"); done
+    for n in "${PRUNE_PATHS[@]}"; do prune+=(-o -path "$HOME/$n"); done
+    for n in "${SKIP_FILES[@]}"; do skip+=(! -name "$n"); done
+    find -H "$1" -mindepth 1 \( "${prune[@]}" \) -prune -o "${skip[@]}" -printf '%P\t%y\0' 2>/dev/null |
+        sort -z -t $'\t' -k1,1 | awk -v RS='\0' -v ORS='\0' -F'\t' -v base="$1" '
+            FILENAME == ARGV[1] { bin[$0] = 1; next } !((base "/" $1) in bin)' <(binaries "$1") - # (not FNR == NR: no binaries
+            # would make it read the list as the binaries)
+}
+# The binary files below $1 (not empty, and grep finds no text in them), NUL-separated, in one pass
+binaries() {
+    find -H "$1" -mindepth 1 -path "$CACHE_ROOT" -prune -o -type f -size +0 -print0 2>/dev/null | xargs -0r grep -LIZ -- . 2>/dev/null
+}
+
+# Root screen: the configured targets first (directories, then files), then all of their contents
+build_root() {
+    local t
+    local -a dirs=() files=()
+    for t in "${TARGETS[@]}"; do
+        [[ -e "$t" ]] || continue
+        if [[ -d "$t" ]]; then dirs+=("$t"); else files+=("$t"); fi
+    done
+    mapfile -t dirs < <(((${#dirs[@]})) && printf '%s\n' "${dirs[@]}" | sort)
+    mapfile -t files < <(((${#files[@]})) && printf '%s\n' "${files[@]}" | sort)
+    for t in "${dirs[@]}"; do printf '%s\t%s/\n' "$t" "${t/#$HOME/\~}"; done
+    for t in "${files[@]}"; do printf '%s\t%s\n' "$t" "${t/#$HOME/\~}"; done
+    for t in "${dirs[@]}"; do
+        walk "$t" | awk -v RS='\0' -F'\t' -v base="$t" -v shown="${t/#$HOME/\~}" \
+            '{ print base "/" $1 "\t" shown "/" $1 ($2 == "d" ? "/" : "") }'
+    done
+}
+
+# Directory screen: ../, the folders in it, its files, then everything deeper
+build_dir() {
+    printf '%s\t../\n' "$(dirname -- "$1")"
+    walk "$1" | awk -v RS='\0' -F'\t' -v base="$1" '
+        { line = base "/" $1 "\t" $1 ($2 == "d" ? "/" : "") }
+        index($1, "/") { deep[nd++] = line; next }
+        $2 == "d" { dirs[ni++] = line; next }
+        { files[nf++] = line }
+        END { for (i = 0; i < ni; i++) print dirs[i]; for (i = 0; i < nf; i++) print files[i]; for (i = 0; i < nd; i++) print deep[i] }'
+}
+
+# The list for DIR ("" = root) as a file: the cached one (then built again in the background), else built now
+list_file() {
+    local dir=$1 key f
+    key=$(printf '%s\n' "$dir" "${TARGETS[@]}" | sha1sum | cut -c1-16) # (root: the targets too, if they change)
+    f="$CACHE_DIR/$key.tsv"
+    mkdir -p "$CACHE_DIR"
+    build() { { if [[ -z "$dir" ]]; then build_root; else build_dir "$dir"; fi; } >"$f.$$.part" && mv "$f.$$.part" "$f"; }
+    if [[ -s "$f" ]]; then
+        (build >/dev/null 2>&1 &) # (detached: the menu doesn't wait for it; written aside, then renamed)
+    else
+        build
+    fi
+    printf '%s\n' "$f"
+}
+
+# ---- picker ----
+pick() { # list file, prompt -> prints the chosen line's path<TAB>shown
+    local list="$1" prompt="$2" self_q shown
+    if [[ "$MODE" == "dmenu" ]]; then
+        if command -v vicinae &>/dev/null; then
+            shown=$(cut -f2- "$list" | vm_pick -n "Config Editor" -p "$prompt" -s "$prompt ({count})") || return 1
+        else
+            shown=$(cut -f2- "$list" | dmenu -l 20 -p "$prompt") || return 1
+        fi
+        awk -F'\t' -v s="$shown" '$2 == s { print; exit }' "$list"
+    else
+        self_q=$(printf '%q' "$SELF")
+        SHELL="$BASH" fzf --prompt="$prompt > " --layout=reverse --border --delimiter=$'\t' --with-nth=2 \
+            --preview="$self_q __preview {1}" --preview-window='right:60%' <"$list" || exit 0 # Esc quits fzf
+    fi
+}
+
+open_file() {
+    local file="$1"
+    local dir
+    dir="$(dirname "$file")"
+
+    # In fzf mode, open directly in the current terminal session
+    if [[ "$MODE" == "fzf" ]]; then
+        cd "$dir" || exit 1
+        exec nvim "$file"
+    fi
+
+    # In dmenu mode, open a new tab in an existing Ghostty instance or spawn a new window
+    if pgrep -x ghostty >/dev/null 2>&1 && ghostty +new-tab --working-directory="$dir" -e nvim "$file" >/dev/null 2>&1; then
+        exit 0
+    fi
+
+    setsid -f ghostty --working-directory="$dir" -e nvim "$file" >/dev/null 2>&1
+}
+
+is_target() {
+    local t
+    for t in "${TARGETS[@]}"; do
+        [[ "$1" == "$t" ]] && return 0
+    done
+    return 1
+}
+
+# Screens for lib/vmenu.sh: in vicinae, Esc goes back one folder and closes
+# at the root. "" = the root list.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+screen_dir() { # DIR ("" = root) FROM (the folder this screen was opened from)
+    local dir=$1 from=${2-} prompt line selection resolved up
+    if [[ -z "$dir" ]]; then
+        prompt="Config Root"
+    else
+        [[ -d "$dir" ]] || return "$VM_BACK"
+        prompt="${dir/#$HOME/\~}"
+    fi
+
+    line=$(pick "$(list_file "$dir")" "$prompt") || return "$VM_BACK"
+    [[ -n "$line" ]] || return "$VM_BACK"
+    resolved=${line%%$'\t'*} selection=${line#*$'\t'}
+
+    if [[ -n "$dir" && "$selection" == "../" ]]; then
+        if is_target "$dir"; then up=""; else up=$(dirname "$dir"); fi
+        # back if that's where we came from; otherwise (a deep folder was
+        # picked directly) open the parent
+        [[ "$up" == "$from" ]] && return "$VM_BACK"
+        vm_go screen_dir "$up" "$dir"
+        return
+    fi
+
+    [[ -n "$resolved" ]] || return "$VM_STAY"
+
+    if [[ -d "$resolved" ]]; then
+        vm_go screen_dir "$resolved" "$dir"
+    elif [[ -f "$resolved" ]]; then
+        if is_text_file "$resolved"; then
+            open_file "$resolved"
+            exit 0
+        fi
+        notify-send -a conf "Config Editor" "Skipped binary file: $(basename "$resolved")" 2>/dev/null ||
+            echo "Binary file skipped: $resolved" >&2
+        return "$VM_STAY"
+    fi
+}
+
+vm_nav screen_dir ""

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WireGuard VPN
+Comment=Connect, disconnect and manage the VPN
+Exec=/home/beffiom/.config/userscripts/bin/vpn -d
+Icon=/home/beffiom/.config/userscripts/share/icons/vpn.png
+Terminal=false
+Categories=Utility;
+Keywords=vpn;wireguard;wg;network;killswitch;

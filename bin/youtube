@@ -1,0 +1,169 @@
+#!/usr/bin/env bun
+// youtube — YouTube in your terminal: a dashboard, search, channels, your subscriptions and their latest videos,
+// and download videos or their audio. Shared parts: lib/media.ts, lib/youtube.ts.
+import * as m from "../lib/media.ts";
+import * as yt from "../lib/youtube.ts";
+
+// ----------------------------------------------------------------- settings ---
+const VIDEO_DIR = `${m.HOME}/Media/Videos/youtube`;  // where video downloads go
+const AUDIO_DIR = `${m.HOME}/Media/Videos/youtube`;  // where audio-only downloads go
+const VIDEO_CMD = "";       // download command (the URL is added); "" = the fish alias ytd
+const AUDIO_CMD = "";       // "" = the fish alias yta
+const VIDEO_NAME = "[{channel}] {title}", AUDIO_NAME = "{channel} - {title}";  // file names (ytd's and yta's), made safe
+const SEARCH_RESULTS = 20;  // videos per search
+const CHANNEL_RESULTS = 20; // channels per channel search
+// one channel per line: genre:::name:::@handle:::language
+const SUBSCRIPTIONS = process.env.YOUTUBE_SUBSCRIPTIONS || `${m.ROOT}/data/youtube.txt`;
+const FEED_MINUTES = 10;    // how long latest reuses each channel's list
+const CHANNEL_EXACT = 100;  // a channel's newest videos with exact dates and pictures (the rest: as listed, rough dates; all listed,
+                            // the newest page at once, the rest in the background; youtube refresh fetches every subscription's)
+const THUMBNAIL = "yes";    // "yes": pictures beside videos and channels (kitty/Ghostty, not in tmux)
+const RELATED = "yes";      // "yes": ^R shows videos related to the highlighted one
+// YouTube's colours (dark theme): red, its text and greys, the highlighted row
+const COLORS = { accent: "#ff0000", text: "#f1f1f1", muted: "#aaaaaa", surface: "#272727", line: "#3f3f3f" };
+Object.assign(m.opts, { name: "youtube", pictures: THUMBNAIL === "yes",
+  icon: "\uf16a", theme: COLORS });
+Object.assign(yt.config, { feedMinutes: FEED_MINUTES, exact: CHANNEL_EXACT });
+
+// ------------------------------------------------------------------ entries ---
+const ROWS = 4, AVATAR_COLS = 8;  // a picture 4 lines high, square
+const { bold, reset } = m.C, muted = (t: string) => m.paint("muted", t), red = (t: string) => m.paint("accent", t);
+async function subscriptions(genres: string[] = []) {  // [{genre, name, id: channel id, handle, line}] A-Z (in these genres)
+  const subs = m.readSubs(SUBSCRIPTIONS).filter((s) => m.inGenres(s.genre, genres));
+  const ids = await Promise.all(subs.map((s) => yt.resolve(s.id)));
+  return subs.map((s, i) => ({ ...s, handle: s.id, id: ids[i] })).filter((s) => s.id)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+}
+const videoEntries = (v: m.View, ids: string[], s: m.State) => yt.videoEntries(ids, s, { under: (x) => (v.kind === "channel" ? "" : x.channel), rough: yt.rough(v) });
+async function channelEntries(v: m.View, ids: string[]): Promise<m.Entry[]> {
+  const subs = await subscriptions(), mine = new Map(subs.map((c) => [c.id, c.genre]));
+  if (v.kind === "subs") ids = v.ids = subs.filter((c) => m.inGenres(c.genre, v.genres)).map((c) => c.id);  // after 5, without it
+  return Promise.all(ids.map(async (id) => {
+    const c = await yt.channel(id);
+    const counts = [c.subs && ` ${c.subs}`, c.videos && ` ${c.videos}`].filter(Boolean).join("   ");
+    return { id, picCols: AVATAR_COLS, pic: await m.picture(await m.image(c.avatar, `${id}.jpg`), AVATAR_COLS, ROWS), lines: [
+      `${bold}${c.name}${reset}`, muted([c.handle || "(no handle)", mine.get(id)].filter(Boolean).join(" · ")), muted(counts || "–"),
+      mine.has(id) ? muted("✓ Subscribed") : `${bold}${red("Subscribe")}`] };
+  }));
+}
+
+// -------------------------------------------------------------------- views ---
+const { view, home, onHome } = m;
+const isVideos = (v: m.View) => !["channels", "subs", "home"].includes(v.kind);
+async function search(query: string) {  // newest first
+  const ids = await yt.searchVideos(query, SEARCH_RESULTS), vids = await yt.videos(ids);
+  return view("search", query, ids.sort((a, b) => vids[b].date.localeCompare(vids[a].date)));
+}
+const channelSearch = async (query: string) => view("channels", `Channels: ${query}`, await yt.searchChannels(query, CHANNEL_RESULTS));
+const subsView = async (genres: string[] = []) =>
+  view("subs", m.genreTitle("Subscriptions", genres), (await subscriptions(genres)).map((c) => c.id), { genres });
+// every subscription's (in these genres) videos, newest first: the newest 15 (RSS), and all the rest Subscriptions or
+// the channel's page has listed. Shown at once from the feeds cached, however old; the background fetches those older
+// than FEED_MINUTES, then the list is redrawn
+async function latestIds(genres: string[]) {
+  const lists = await Promise.all((await subscriptions(genres)).map((c) => yt.times(c.id, true)));
+  return m.uniq(lists.flat().sort((a, b) => b[1] - a[1]).map((x) => x[0]));
+}
+const latest = async (genres: string[] = []) =>
+  view("latest", m.genreTitle("Latest", genres), await latestIds(genres), { paged: true, genres, grow: `latest:${genres}` });
+async function channelView(cid: string, name: string) {  // all its videos: the newest page now, the rest in the background
+  await yt.listing(cid);
+  return view("channel", name, yt.listedIds(cid), { cid, grow: `channel:${cid}`, mine: await subscribed(cid) });
+}
+const subscribed = async (cid: string) => (await subscriptions()).some((c) => c.id === cid);  // (a channel page keeps it: keys 4/5)
+async function channelOf(id: string) {  // [channel id, name] of a video, or of a channel in a channel list
+  if (id.startsWith("UC")) return [id, (await yt.channel(id)).name];
+  const x = (await yt.videos([id]))[id];
+  return [x.channelId, x.channel];
+}
+// The dashboard: the wordmark (You, and Tube on red, like the old logo) and a menu of keys
+function dashboard() {
+  const n = m.readSubs(SUBSCRIPTIONS).length, onRed = "\x1b[48;2;255;0;0m\x1b[38;2;255;255;255m";
+  return m.dashboard([["▀▄▀ █▀█ █ █", "▀█▀ █ █ █▄▄ █▀▀"], [" █  █▄█ █▄█", " █  █▄█ █▄█ ██▄"]].map(([you, tube]) => `${bold}${you}  ${onRed} ${tube} ${reset}`),
+    [["L", "Latest", `newest from ${n} channels`], ["S", "Subscriptions", `${n} channels, A to Z`], ["s", "Search", "videos, newest first"], ["c", "Channels", "find a channel"]]);
+}
+
+// --------------------------------------------------------------------- keys ---
+const app: m.App = {
+  markable: isVideos,
+  entries: async (v, ids, s) => (onHome(v) ? [] : isVideos(v) ? videoEntries(v, ids, s) : channelEntries(v, ids)),
+  open: async (_v, id) => channelView(id, (await yt.channel(id)).name),
+  page: (v) => (onHome(v) ? dashboard() : undefined),
+  grow: async (v, tick, still) => {  // Latest's feeds (redrawn only if one was fetched again); a channel's whole list
+    if (v.kind !== "latest") return yt.growChannel(v.cid, true, tick, still);
+    const before = m.spent.requests;
+    await Promise.all((await subscriptions(v.genres)).map((c) => yt.rss(c.id)));
+    return m.spent.requests > before;
+  },
+  refresh: async (v) => { if (v.cid) v.ids = yt.listedIds(v.cid); else if (v.kind === "latest") v.ids = await latestIds(v.genres ?? []); },
+  keys: {
+    // anywhere
+    H: m.homeKey,
+    s: { label: "s search", hint: onHome, ask: ["", "Search YouTube"], run: async (s) => (s.input ? search(s.input) : undefined) },
+    c: { label: "c channels", hint: onHome, ask: ["", "Search channels"], run: async (s) => (s.input ? channelSearch(s.input) : undefined) },
+    S: { label: "S subscriptions", hint: onHome, run: () => subsView() },
+    L: { label: "L latest", hint: onHome, run: () => latest() },
+    f: m.genreKey({ latest, subs: subsView }),
+    // on lists
+    D: { label: "D download", dialog: true, when: isVideos, run: download },
+    "2": { label: "2 channel", when: (v) => isVideos(v) && v.kind !== "channel",
+      run: async (_s, id) => { const [cid, name] = await channelOf(id); if (cid) return channelView(cid, name); } },
+    "3": { label: "3 related", when: (v) => RELATED === "yes" && isVideos(v), run: async (_s, id) => view("related", "Related", await yt.related(id)) },
+    // on a channel's page: the channel's (4 when you aren't subscribed, 5 when you are); elsewhere: the row's
+    "4": { label: "4 subscribe", dialog: true, when: (v) => ["search", "related", "channels"].includes(v.kind) || (v.kind === "channel" && !v.mine),
+      run: async (s, id) => {
+        const v = s.stack[s.stack.length - 1], [cid, name] = v.kind === "channel" ? [v.cid, v.title] : await channelOf(id);
+        const handle = cid && ((await yt.channel(cid)).handle || cid);
+        if (cid) await m.subscribe(SUBSCRIPTIONS, name, await subscribed(cid), (g) => `${g}:::${name}:::${handle}:::en`);
+        if (v.kind === "channel") v.mine = await subscribed(cid);
+      } },
+    "5": { label: "5 unsubscribe", dialog: true, when: (v) => v.kind === "subs" || (v.kind === "channel" && v.mine),
+      run: async (s, id) => {
+        const v = s.stack[s.stack.length - 1], cid = v.kind === "channel" ? v.cid : id;
+        m.unsubscribe(SUBSCRIPTIONS, (await subscriptions()).find((x) => x.id === cid));
+        if (v.kind === "channel") v.mine = await subscribed(cid);
+      } },
+    y: { label: "y copy URL", when: (v) => !onHome(v), run: async (s, id) => yt.copied(s, yt.url(id)) },
+    Y: { label: "Y channel URL", when: isVideos, run: async (s, id) => yt.copied(s, yt.url((await channelOf(id))[0])) },
+  },
+};
+async function download(s: m.State, id: string) {  // D: in a box (lib/youtube.ts), in the channel's (first) genre's folder if you're subscribed
+  const genre = new Map((await subscriptions()).map((c) => [c.id, m.genresOf(c.genre)[0] ?? ""]));
+  const vids = await yt.videos(s.marks.length ? s.marks.map((x) => x[0]) : [id]), name = (kind: string, v: string) =>
+    (kind === "V" ? VIDEO_NAME : AUDIO_NAME).replace(/\{(channel|title)\}/g, (_, f: "channel" | "title") => m.safeName(vids[v][f])).replaceAll("%", "%%");
+  const folder = (v: string) => (genre.get(vids[v]?.channelId) ? `/${m.safeName(genre.get(vids[v].channelId)!)}` : "");
+  return yt.download(s, id, (v, kind) => (kind === "V" ? VIDEO_DIR : AUDIO_DIR) + folder(v),
+    (kind, v) => [...(kind === "V" ? yt.command(VIDEO_CMD, "ytd") : yt.command(AUDIO_CMD, "yta")), "-o", `${name(kind, v)}.%(ext)s`]);
+}
+
+// --------------------------------------------------------------------- main ---
+const USAGE = `youtube — YouTube in your terminal: browse, search, download videos or their audio
+
+  youtube                    the dashboard
+  youtube search [QUERY]     videos (${SEARCH_RESULTS}, newest first)
+  youtube channel [QUERY]    channels; ENTER opens all of one's uploads (the newest ${CHANNEL_EXACT} with exact dates and pictures)
+  youtube subscriptions [GENRES]  your channels A-Z, from ${m.tilde(SUBSCRIPTIONS)}
+  youtube latest [GENRES]    the newest videos from your subscriptions (no shorts)
+  youtube refresh [GENRES]   caches every subscription's whole list (the newest ${CHANNEL_EXACT}: details, pictures); later: what's new
+  GENRES: comma-separated, e.g. games,manga (${m.GENRES.join(", ")})
+
+Anywhere: H dashboard · s search · c channels · S subscriptions · L latest · Q quit
+Lists (vim-like): j/k down/up · gg/G top/bottom · h/l previous/next page · / or i filter (ENTER keeps it to move in, ESC clears it) ·
+SPACE or TAB mark a video · a mark its audio only · D download (the marked videos, or the
+highlighted one; you see the list and confirm twice) · 1 your marks · 2 the video's
+channel · 3 related videos · 4 subscribe (then pick its genres) · 5 unsubscribe (on a channel's page: that channel, whichever applies) · y copy the URL
+(Latest, Subscriptions: f pick genres: j/k/h/l, SPACE marks several, a all)
+(Y: the video's channel) · ESC back.
+
+Video downloads: ${m.tilde(VIDEO_DIR)}/GENRE (${VIDEO_CMD || "fish alias ytd"}; GENRE: the channel's first, if you're subscribed)
+Audio downloads: ${m.tilde(AUDIO_DIR)}/GENRE (${AUDIO_CMD || "fish alias yta"})
+Settings are at the top of ${m.tilde(m.SELF)}.`;
+
+const { command, arg: query } = await m.start(app, USAGE, ["", "search", "channel", "subscriptions", "latest", "refresh"]);
+m.checkSubs(SUBSCRIPTIONS, [m.genreCheck, m.need("name"), (x) => (/^(@\S+|UC[\w-]{22})$/.test(x) ? "" : `"${x}" isn't an @handle or channel id`), m.langCheck], 3);
+if (!VIDEO_CMD.trim() && !Bun.which("fish")) m.die("set VIDEO_CMD / AUDIO_CMD at the top of the script (fish isn't installed)");
+const genres = ["latest", "subscriptions", "refresh"].includes(command) ? m.genreArgs(query) : [];
+if (command === "refresh") await yt.refreshChannels(await subscriptions(genres), true);
+else if (["search", "channel"].includes(command) && !query) await m.run(app, home(), command === "search" ? "s" : "c");  // the search box, at once
+else await m.launch(app, async () => (command === "search" ? search(query) : command === "channel" ? channelSearch(query)
+  : command === "latest" ? latest(genres) : command === "subscriptions" ? subsView(genres) : home()), !command, genres.length ? ` in ${genres.join(", ")}` : "");

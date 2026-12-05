@@ -1,0 +1,276 @@
+#!/usr/bin/env bun
+// podcasts — podcasts in your terminal: a dashboard, your shows (RSS feeds and YouTube channels) and their latest
+// episodes, Apple Podcasts' search and top charts, show notes, and downloads. Shared parts: lib/media.ts, lib/youtube.ts.
+import * as m from "../lib/media.ts";
+import * as yt from "../lib/youtube.ts";
+
+// ----------------------------------------------------------------- settings ---
+const DOWNLOAD_DIR = `${m.HOME}/Media/Audio/Podcasts`;  // Show Name/[YYYY-MM-DD] Episode (1h 35m).mp3 (YouTube video: .mp4)
+// one show per line: genre:::RSS or YT:::name:::feed or channel address:::language
+const SUBSCRIPTIONS = process.env.PODCASTS_SUBSCRIPTIONS || `${m.ROOT}/data/podcasts.txt`;
+const LATEST_DAYS = 0;      // how far back Latest goes (0: everything known: every feed, every listed YouTube episode)
+const CHANNEL_EXACT = 100;  // a YouTube show's newest episodes with exact dates (the rest: rough dates); all listed, the newest
+                            // page at once, the rest in the background; podcasts refresh fetches every show's
+const FEED_MINUTES = 60;    // how long a feed is reused before it's fetched again
+const SEARCH_RESULTS = 25;  // shows per search
+const COUNTRY = "us";       // Apple Podcasts' store (search, top charts)
+const THUMBNAIL = "yes";    // "yes": shows' pictures (kitty/Ghostty, not in tmux)
+const SHOW_PICTURES = "yes"; // "yes": beside episodes too, their show's picture
+const MP3 = ["-codec:a", "libmp3lame", "-q:a", "6", "-ac", "1"];  // castman's mp3 (mono, ~65 kbps): RSS episodes, YouTube audio
+// yt-dlp for YouTube episodes (castman's): sponsor segments cut, chapters, cover, tags (artist, album: the channel; genre Podcast)
+const YTDLP = ["yt-dlp", "--no-playlist", "--sponsorblock-remove", "sponsor,selfpromo,interaction", "--embed-chapters",
+  "--embed-metadata", "--embed-thumbnail", "--parse-metadata", "%(uploader,channel)s:%(meta_artist)s",
+  "--parse-metadata", "%(uploader,channel)s:%(meta_album)s", "--parse-metadata", "Podcast:%(meta_genre)s"];
+const YTDLP_AUDIO = ["-x", "--audio-format", "mp3", "--audio-quality", "0", "--postprocessor-args", `ExtractAudio:${MP3.join(" ")}`];
+const YTDLP_VIDEO = ["-f", "bestvideo[height=1080][vcodec!^=avc][protocol=https]+bestaudio[acodec^=mp4a]/bestvideo[height=720][vbr>=1000]+bestaudio[acodec^=mp4a]/bestvideo[height<=720]+bestaudio[acodec^=mp4a]",
+  "-S", "vcodec:vp9,res:1080", "--remux-video", "mp4", "--merge-output-format", "mp4"];
+// Apple Podcasts' colours (dark): its purple, text and greys, the highlighted row
+const COLORS = { accent: "#872ec4", text: "#f1f1f1", muted: "#a39aa9", surface: "#2a2230", line: "#3d3345" };
+Object.assign(yt.config, { exact: CHANNEL_EXACT });
+Object.assign(m.opts, { name: "podcasts", pictures: THUMBNAIL === "yes", icon: "", theme: COLORS, marks: { V: "episode" } });
+
+// -------------------------------------------------------------------- feeds ---
+type Ep = { id: string; title: string; show: string; showId?: string; date: string; t: number; seconds: number; url: string; notes: string; yt: boolean; rough?: boolean; adult?: boolean };  // adult: age-restricted YouTube
+type Feed = { name: string; art: string; eps: Ep[] };
+type Show = { name: string; feed: string };  // an RSS show: its id is f:<hash of the feed>, an episode's e:<feed's>:<its own>
+const isYT = (id: string) => !id.includes(":");  // YouTube video and channel ids
+const { tag, attr, plain, hash, view, home, onHome } = m;
+const feeds = new Map<string, Promise<Feed>>();
+// kept FEED_MINUTES (older if it fails); the show notes kept apart (notes:), read only for the notes box: with them every
+// key press would read several MB
+const feed = (url: string, fresh = false) => feeds.get(url) ?? feeds.set(url, (async (): Promise<Feed> => {
+  const key = `feed3:${url}`, hit = !fresh && m.cache.get(key, FEED_MINUTES * 60);
+  if (hit) return hit;
+  try {
+    const r = await m.request(url);
+    if (!r.ok) throw new Error();
+    const [head, ...items] = (await r.text()).split(/<item[\s>]/), name = tag(head, "title"), fh = hash(url), notes: Record<string, string> = {};
+    const f: Feed = { name, art: attr(head, "itunes:image", "href") || tag(tag(head, "image"), "url"), eps: items.map((x) => {
+      const t = Date.parse(tag(x, "pubDate")) / 1000 || 0, file = attr(x, "enclosure", "url");
+      const id = `e:${fh}:${hash(tag(x, "guid") || file)}`;
+      notes[id] = plain(tag(x, "content:encoded") || tag(x, "description") || tag(x, "itunes:summary"));
+      return { id, title: tag(x, "title"), show: name, t, date: t ? new Date(t * 1000).toLocaleDateString("sv") : "",
+        seconds: tag(x, "itunes:duration").split(":").reduce((a, b) => a * 60 + (+b || 0), 0), url: file, yt: false, notes: "" };
+    }).filter((e) => e.url).sort((a, b) => b.t - a.t) };
+    m.cache.put(key, f);
+    m.cache.put(`notes:${url}`, notes);
+    return f;
+  } catch { return m.cache.get(key) ?? { name: "", art: "", eps: [] }; }
+})()).get(url)!;
+const remember = (sh: Show) => {  // (written at most daily: a write on every key press would slow each one)
+  const id = `f:${hash(sh.feed)}`, kept = m.cache.get(`show:${id}`, 86400);
+  if (kept?.name !== sh.name) m.cache.put(`show:${id}`, sh);
+  return id;
+};
+const show = (id: string): Show => m.cache.get(`show:${id}`) ?? { name: "", feed: "" };
+// Apple Podcasts: search, top charts, and a show's picture, author and genre
+type Apple = { id: number; name: string; feed: string; art: string; by: string; genre: string; count: number };
+const itunes = async (q: string): Promise<Apple[]> => ((await m.json(`https://itunes.apple.com/${q}&country=${COUNTRY}`).catch(() => ({}))).results ?? [])
+  .filter((r: any) => r.feedUrl).map((r: any) => ({ id: r.collectionId, name: r.collectionName, feed: r.feedUrl, art: r.artworkUrl600 ?? r.artworkUrl100 ?? "",
+    by: r.artistName ?? "", genre: r.primaryGenreName ?? "", count: r.trackCount ?? 0 }));
+const bare = (u: string) => u.replace(/^https?:\/\/|\/$/g, "").toLowerCase();
+async function apple(sh: Show): Promise<Apple | undefined> {  // found by its feed (else its name); kept
+  const hit = m.cache.get(`ap:${sh.feed}`);
+  if (hit) return hit.feed ? hit : undefined;
+  const rs = await itunes(`search?media=podcast&entity=podcast&limit=10&term=${encodeURIComponent(sh.name)}`);
+  const r = rs.find((r) => bare(r.feed) === bare(sh.feed)) ?? rs.find((r) => r.name.toLowerCase() === sh.name.toLowerCase());
+  m.cache.put(`ap:${sh.feed}`, r ?? {});
+  return r;
+}
+const appleShows = (rs: Apple[]) => rs.map((r) => { m.cache.put(`ap:${r.feed}`, r); return remember({ name: r.name, feed: r.feed }); });
+async function subscriptions(genres: string[] = []) {  // [{genre, type, name, url, line, id}] A-Z (in these genres)
+  const subs = m.records(SUBSCRIPTIONS).map(({ fields: [genre = "", type = "", name = "", url = "", lang = ""], line }) =>
+    ({ genre, type: type.toUpperCase(), name, url, lang, line, id: "" })).filter((s) => m.inGenres(s.genre, genres));
+  await Promise.all(subs.map(async (s) => {
+    s.id = s.type === "YT" ? await yt.resolve(s.url.match(/\/channel\/(UC[\w-]+)/)?.[1] ?? s.url.match(/@[^/?#]+/)?.[0] ?? s.url) : remember({ name: s.name, feed: s.url });
+  }));
+  return subs.filter((s) => s.id).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+}
+
+// ------------------------------------------------------------------ entries ---
+const ROWS = 4, AVATAR_COLS = 8;
+const { bold, reset } = m.C, muted = (t: string) => m.paint("muted", t);
+const length = (sec: number) => {  // castman's: 35m, 1h 05m (minutes rounded down)
+  const h = Math.floor(sec / 3600), min = Math.floor((sec % 3600) / 60);
+  return h ? `${h}h ${String(min).padStart(2, "0")}m` : `${min}m`;
+};
+async function episodes(ids: string[], v?: m.View) {  // id -> episode (the show named as you subscribed to it); on a YouTube show's page, some as listed
+  const rough = v ? yt.rough(v) : new Map<string, yt.Listed>(), vids = await yt.videos(ids.filter((id) => isYT(id) && !rough.has(id))), names = new Map((await subscriptions()).map((s) => [s.id, s.name])), out: Record<string, Ep> = {};
+  await Promise.all(ids.map(async (id) => {
+    const r = rough.get(id);
+    if (r) return void (out[id] = { id, title: r.title, show: "", showId: v!.cid, date: "", t: r.t, seconds: r.seconds, url: yt.url(id), notes: "", yt: true, rough: true });
+    if (isYT(id)) { const x = vids[id]; out[id] = { id, title: x.title, show: names.get(x.channelId) ?? x.channel, showId: x.channelId, date: x.date, t: 0, seconds: x.seconds, url: yt.url(id), notes: "", yt: true, adult: x.adult }; return; }
+    const sid = `f:${id.split(":")[1]}`, sh = show(sid), e = sh.feed && (await feed(sh.feed)).eps.find((e) => e.id === id);
+    if (e) out[id] = { ...e, show: sh.name || e.show, showId: sid };
+  }));
+  return out;
+}
+// a show's picture: Apple Podcasts' (else the feed's), or the channel's; drawn once per show, shared by its episodes
+async function showPicture(id: string) {
+  const art = isYT(id) ? (await yt.channel(id)).avatar : (await apple(show(id)))?.art || (await feed(show(id).feed)).art;
+  return m.picture(await m.image(art, `${hash(art)}.jpg`), AVATAR_COLS, ROWS);
+}
+async function episodeEntries(v: m.View, ids: string[], s: m.State): Promise<m.Entry[]> {  // the show named only off its page
+  const eps = await episodes(ids, v), marked = new Set(s.marks.map((x) => x[0])), pics = SHOW_PICTURES === "yes", w = m.textWidth(pics ? AVATAR_COLS : 0);
+  return Promise.all(ids.filter((id) => eps[id]).map(async (id) => {
+    const e = eps[id], mk = (marked.has(id) ? `${m.paint("accent", "✓")} ` : "") + (e.adult ? `${m.C.red}${bold}18+${reset} ` : "");  // (18+: age-restricted)
+    return { id, picCols: AVATAR_COLS, pic: pics && e.showId ? await showPicture(e.showId) : undefined, lines: [`${mk}${bold}${m.fit(e.title, w - Bun.stringWidth(mk))}${reset}`, ...(v.kind === "show" ? [] : [muted(m.fit(e.show, w))]),
+      muted(` ${e.rough ? yt.ago(e.t) : m.longDate(e.date)}`), muted(` ${e.seconds ? length(e.seconds) : "–"}`)] };
+  }));
+}
+async function showEntries(ids: string[]): Promise<m.Entry[]> {
+  const mine = new Map((await subscriptions()).map((s) => [s.id, s.genre])), w = m.textWidth(AVATAR_COLS);
+  return Promise.all(ids.map(async (id) => {
+    let [name, by, info] = ["", "", ""];
+    if (isYT(id)) {
+      const c = await yt.channel(id);
+      [name, by, info] = [c.name, `YouTube · ${c.handle || "channel"}`, [c.subs && `${c.subs} subscribers`, c.videos && `${c.videos} videos`].filter(Boolean).join(" · ")];
+    } else {
+      const sh = show(id), a = await apple(sh);
+      [name, by, info] = [sh.name, a?.by || "RSS", [mine.get(id) || a?.genre, a?.count && `${a.count} episodes`].filter(Boolean).join(" · ")];
+    }
+    return { id, picCols: AVATAR_COLS, pic: await showPicture(id), lines: [
+      `${bold}${m.fit(name, w)}${reset}`, muted(m.fit(by, w)), muted(m.fit((isYT(id) ? [mine.get(id), info].filter(Boolean).join(" · ") : info) || "–", w)), mine.has(id) ? muted("✓ Subscribed") : `${bold}${m.paint("accent", "Subscribe")}${reset}`] };
+  }));
+}
+
+// -------------------------------------------------------------------- views ---
+const isEpisodes = (v: m.View) => ["latest", "show", "marks"].includes(v.kind);
+const subsView = async (genres: string[] = []) =>
+  view("subs", m.genreTitle("Subscriptions", genres), (await subscriptions(genres)).map((s) => s.id), { genres });
+const search = async (q: string) => view("search", `Search: ${q}`, appleShows(await itunes(`search?media=podcast&entity=podcast&limit=${SEARCH_RESULTS}&term=${encodeURIComponent(q)}`)));
+const youtube = async (q: string) => view("youtube", `YouTube: ${q}`, await yt.searchChannels(q, SEARCH_RESULTS));
+async function latest(genres: string[] = []) {  // every show's (in these genres) episodes of the last LATEST_DAYS days, newest first
+  const since = LATEST_DAYS ? Date.now() / 1000 - LATEST_DAYS * 86400 : 0;
+  const lists = await Promise.all((await subscriptions(genres)).map(async (s) => (s.type === "YT" ? await yt.times(s.id) : (await feed(s.url)).eps.map((e): [string, number] => [e.id, e.t]))));
+  return view("latest", m.genreTitle("Latest", genres), m.uniq(lists.flat().filter((x) => x[1] >= since).sort((a, b) => b[1] - a[1]).map((x) => x[0])), { paged: true, genres });
+}
+async function top() {  // Apple Podcasts' top 100 (kept a day)
+  let ids: string[] = m.cache.get(`top:${COUNTRY}`, 86400);
+  if (!ids) {
+    const chart: string[] = (await m.json(`https://rss.applemarketingtools.com/api/v2/${COUNTRY}/podcasts/top/100/podcasts.json`)).feed.results.map((r: any) => String(r.id));
+    const rs = (await itunes(`lookup?id=${chart.join(",")}`)).sort((a, b) => chart.indexOf(String(a.id)) - chart.indexOf(String(b.id)));
+    m.cache.put(`top:${COUNTRY}`, (ids = appleShows(rs)));
+  }
+  return view("top", `Top podcasts (${COUNTRY.toUpperCase()})`, ids, { paged: true });
+}
+const subscribed = async (id: string) => (await subscriptions()).some((x) => x.id === id);
+async function showView(id: string) {  // all a show's episodes, newest first (a channel's: the newest page now, the rest in the background)
+  const mine = await subscribed(id);  // (the show page keeps it: keys 4/5)
+  if (!isYT(id)) return view("show", show(id).name, (await feed(show(id).feed)).eps.map((e) => e.id), { show: id, mine });
+  await yt.listing(id);
+  return view("show", (await yt.channel(id)).name, yt.listedIds(id), { cid: id, grow: `show:${id}`, show: id, mine });
+}
+// The dashboard: the wordmark in purple, and a menu of keys
+function dashboard() {
+  const n = m.records(SUBSCRIPTIONS).length;
+  return m.dashboard(["█▀█ █▀█ █▀▄ █▀▀ ▄▀█ █▀▀ ▀█▀ █▀▀", "█▀▀ █▄█ █▄▀ █▄▄ █▀█ ▄▄█  █  ▄▄█"].map((l) => `${bold}${m.paint("accent", l)}${reset}`),
+    [["L", "Latest", LATEST_DAYS ? `the last ${LATEST_DAYS} days of ${n} shows` : `newest from ${n} shows`], ["S", "Subscriptions", `${n} shows, A to Z`],
+      ["s", "Search", "shows on Apple Podcasts"], ["Y", "YouTube", "find a channel"], ["T", "Top charts", "Apple Podcasts' top 100"]]);
+}
+
+// ---------------------------------------------------------- notes, download ---
+async function notes(_s: m.State, id: string) {  // ENTER: the show notes in a box
+  const e = (await episodes([id]))[id];
+  if (e) await m.textBox(e.show, [e.title, `${m.longDate(e.date)}${e.seconds ? ` · ${length(e.seconds)}` : ""}`, "", (e.yt ? await yt.description(id) : m.cache.get(`notes:${show(e.showId!).feed}`)?.[id]) || "(no show notes)"].join("\n"));
+}
+// RSS: curl, then ffmpeg to castman's mp3 with tags and the show's picture; YouTube: yt-dlp (audio, video or both, asked)
+const RSS_JOB = `o=$1 u=$2; shift 2; [ -e "$o" ] && { echo "already downloaded"; exit 0; }
+curl -fL --progress-bar -o "$o.src" "$u" && echo "converting to mp3…" && ffmpeg -nostdin -v error -stats -y -i "$o.src" "$@" -f mp3 "$o.part" && mv "$o.part" "$o"; c=$?; rm -f "$o.src" "$o.part"; exit $c`;
+const safe = m.safeName, fileName = (e: Ep) => `[${e.date}] ${safe(e.title)}${e.seconds ? ` (${length(e.seconds)})` : ""}`;
+// an episode you have is found by its date and title, whatever length its name gives: that file's name is used, so
+// it's skipped; else a new one
+const named = (dir: string, e: Ep, ext: string) => m.haveFile(dir, `[${e.date}] ${safe(e.title)}`, ext) || fileName(e);
+async function download(s: m.State, id: string) {  // D: the marked episodes (or the highlighted one), in a box
+  const eps = Object.values(await episodes(s.marks.length ? s.marks.map((x) => x[0]) : id ? [id] : []));
+  if (!eps.length) return;
+  const dir = (e: Ep) => `${DOWNLOAD_DIR}/${safe(e.show)}`, tubes = eps.filter((e) => e.yt);
+  const covers = Object.fromEntries(await Promise.all(eps.filter((e) => !e.yt).map(async (e) => {
+    const sh = show(`f:${e.id.split(":")[1]}`), art = (await apple(sh))?.art || (await feed(sh.feed)).art;
+    return [e.id, await m.image(art, `${hash(art)}.jpg`)];
+  })));
+  const rss = (e: Ep): m.Job => ({ id: e.id, label: e.title, cwd: dir(e), cmd: ["sh", "-c", RSS_JOB, "sh", `${dir(e)}/${named(dir(e), e, "mp3")}.mp3`, e.url,
+    ...(covers[e.id] ? ["-i", covers[e.id], "-map", "0:a", "-map", "1:v:0", "-c:v", "mjpeg", "-vf", "scale=800:800:force_original_aspect_ratio=decrease", "-disposition:v:0", "attached_pic"] : ["-map", "0:a"]),
+    ...MP3, ...Object.entries({ title: e.title, artist: e.show, album: e.show, genre: "Podcast", date: e.date }).flatMap(([k, x]) => ["-metadata", `${k}=${x}`]), "-id3v2_version", "3"] });
+  const tube = (e: Ep, k: string): m.Job => ({ id: e.id, label: `${e.title} (${k === "v" ? "video" : "audio"})`, cwd: dir(e),
+    cmd: [...YTDLP, ...(k === "v" ? YTDLP_VIDEO : YTDLP_AUDIO), "-o", `${named(dir(e), e, k === "v" ? "mp4" : "mp3").replaceAll("%", "%%")}.%(ext)s`, e.url] });
+  const jobs = (answer: string) => { const k = answer || "v"; return ["v", "a", "b"].includes(k) ? eps.flatMap((e) => (!e.yt ? [rss(e)] : k === "b" ? [tube(e, "v"), tube(e, "a")] : [tube(e, k)])) : undefined; };
+  const preview = [`→ ${m.tilde(DOWNLOAD_DIR)}`, ...eps.map((e) => `  ${safe(e.show)}/${fileName(e)}.${e.yt ? "mp4 or mp3" : "mp3"}`), ""];
+  const done = await m.jobsBox("Download", preview, "download", `${eps.length} episode${eps.length === 1 ? "" : "s"}`,
+    tubes.length ? { question: `${tubes.length} from YouTube: [v]ideo (mp4), [a]udio (mp3) or [b]oth? [V/a/b] `, jobs } : jobs("a")!, tubes.length ? yt.POT : undefined);
+  s.marks = s.marks.filter((x) => !done.some((j) => j.id === x[0]));
+}
+
+// --------------------------------------------------------------------- keys ---
+const showOf = async (id: string) => (isYT(id) ? (await yt.videos([id]))[id].channelId : `f:${id.split(":")[1]}`);
+const app: m.App = {
+  markable: isEpisodes,
+  entries: async (v, ids, s) => (onHome(v) ? [] : isEpisodes(v) ? episodeEntries(v, ids, s) : showEntries(ids)),
+  open: async (_v, id) => showView(id),
+  read: notes,
+  page: (v) => (onHome(v) ? dashboard() : undefined),
+  grow: async (v, tick, still) => yt.growChannel(v.cid, false, tick, still),  // a YouTube show's whole list
+  refresh: async (v) => { if (v.cid) v.ids = yt.listedIds(v.cid); },
+  keys: {
+    // anywhere
+    H: m.homeKey,
+    L: { label: "L latest", hint: onHome, run: () => latest() },
+    S: { label: "S subscriptions", hint: onHome, run: () => subsView() },
+    f: m.genreKey({ latest, subs: subsView }),
+    s: { label: "s search", hint: onHome, ask: ["", "Search Apple Podcasts"], run: async (s) => (s.input ? search(s.input) : undefined) },
+    Y: { label: "Y youtube", hint: onHome, ask: ["", "Search YouTube channels"], run: async (s) => (s.input ? youtube(s.input) : undefined) },
+    T: { label: "T top charts", hint: onHome, run: top },
+    // on lists
+    D: { label: "D download", dialog: true, when: isEpisodes, run: download },
+    "2": { label: "2 show", when: (v) => isEpisodes(v) && v.kind !== "show", run: async (_s, id) => showView(await showOf(id)) },
+    // on a show's page: the show's (4 when you aren't subscribed, 5 when you are); elsewhere: the row's
+    "4": { label: "4 subscribe", dialog: true, when: (v) => ["search", "youtube", "top"].includes(v.kind) || (v.kind === "show" && !v.mine),
+      run: async (s, row) => {
+        const v = s.stack[s.stack.length - 1], id = v.kind === "show" ? v.show : row;
+        const [type, name, url] = isYT(id) ? ["YT", (await yt.channel(id)).name, yt.url(id)] : ["RSS", show(id).name, show(id).feed];
+        await m.subscribe(SUBSCRIPTIONS, name, await subscribed(id), (g) => `${g}:::${type}:::${name}:::${url}:::en`, 2);
+        if (v.kind === "show") v.mine = await subscribed(id);
+      } },
+    "5": { label: "5 unsubscribe", dialog: true, when: (v) => v.kind === "subs" || (v.kind === "show" && v.mine),
+      run: async (s, row) => {
+        const v = s.stack[s.stack.length - 1], id = v.kind === "show" ? v.show : row;
+        m.unsubscribe(SUBSCRIPTIONS, (await subscriptions()).find((x) => x.id === id), 2);
+        if (v.kind === "show") v.mine = await subscribed(id);
+      } },
+    y: { label: "y copy URL", when: (v) => !onHome(v),
+      run: async (s, id) => yt.copied(s, isYT(id) ? yt.url(id) : id.startsWith("e:") ? (await episodes([id]))[id]?.url ?? "" : show(id).feed) },
+  },
+};
+
+// --------------------------------------------------------------------- main ---
+const USAGE = `podcasts — podcasts in your terminal: your shows (RSS and YouTube), Apple Podcasts, show notes, downloads
+
+  podcasts                     the dashboard
+  podcasts latest [GENRES]     ${LATEST_DAYS ? `episodes of the last ${LATEST_DAYS} days` : "every episode"} from your shows, newest first
+  podcasts subscriptions [GENRES]  your shows A-Z, from ${m.tilde(SUBSCRIPTIONS)}
+  GENRES: comma-separated, e.g. history,philosophy (${m.GENRES.join(", ")})
+  podcasts search [QUERY]      shows on Apple Podcasts (${SEARCH_RESULTS})
+  podcasts youtube [QUERY]     YouTube channels
+  podcasts top                 Apple Podcasts' top 100 (${COUNTRY.toUpperCase()})
+  podcasts refresh [GENRES]    caches every show: its feed, or a YouTube show's whole list (the newest ${CHANNEL_EXACT}'s details)
+
+Anywhere: H dashboard · L latest · S subscriptions · s search · Y youtube · T top charts · Q quit
+Lists (vim-like): j/k down/up · gg/G top/bottom · h/l pages · / or i filter (ENTER keeps it to move in, ESC clears it) ·
+ENTER a show's episodes, or an episode's show notes (j/k scroll) · SPACE or TAB mark an episode · D download (the marked
+episodes, or the highlighted one; YouTube ones: video, audio or both, asked; you see the list and confirm twice) ·
+1 your marks · 2 the episode's show · 4 subscribe (then pick its genres) · 5 unsubscribe (on a show's page: that show, whichever applies) · y copy the URL · ESC back ·
+Latest, Subscriptions: f pick genres (j/k/h/l, SPACE marks several, a all).
+
+Downloads: ${m.tilde(DOWNLOAD_DIR)}/Show/[YYYY-MM-DD] Episode (1h 35m).mp3 (YouTube video: .mp4)
+Settings are at the top of ${m.tilde(m.SELF)}.`;
+
+const { command, arg: query } = await m.start(app, USAGE, ["", "latest", "subscriptions", "search", "youtube", "top", "refresh"], ["fzf", "yt-dlp", "ffmpeg", "curl"]);
+m.checkSubs(SUBSCRIPTIONS, [m.genreCheck, (x) => (/^(RSS|YT)$/i.test(x) ? "" : `"${x}" isn't RSS or YT`), m.need("name"), m.urlCheck, m.langCheck], 4);
+const genres = ["latest", "subscriptions", "refresh"].includes(command) ? m.genreArgs(query) : [];
+if (command === "refresh") {  // the feeds at once (fetched again), then the YouTube shows
+  const subs = await subscriptions(genres);
+  for (const x of subs.filter((x) => x.type !== "YT")) console.error(`${x.name}: ${(await feed(x.url, true)).eps.length} episodes`);
+  await yt.refreshChannels(subs.filter((x) => x.type === "YT"), false);
+} else if (["search", "youtube"].includes(command) && !query) await m.run(app, home(), command === "search" ? "s" : "Y");
+else await m.launch(app, async () => (command === "latest" ? latest(genres) : command === "subscriptions" ? subsView(genres) : command === "search" ? search(query)
+  : command === "youtube" ? youtube(query) : command === "top" ? top() : home()), !command, genres.length ? ` in ${genres.join(", ")}` : "");

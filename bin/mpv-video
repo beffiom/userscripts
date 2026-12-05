@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#
+# Play video in mpv without touching MPRIS or the bar label.
+# Music that was playing is paused for the duration and resumed afterwards.
+
+scripts_dir="${XDG_CONFIG_HOME:-$HOME/.config}/mpv/scripts"
+
+# mpv-mpris (mpris.so) does not read a "mpris=no" script-opt, so the old
+# --script-opts=mpris=no did nothing and every video registered on MPRIS.
+# The only reliable off switch is --load-scripts=no, which also drops user
+# scripts, so add them back one by one, skipping mpris.
+script_args=(--load-scripts=no)
+shopt -s nullglob
+for s in "$scripts_dir"/*; do
+    case "${s##*/}" in
+    mpris* | .*) continue ;;
+    esac
+    script_args+=("--scripts-append=$s")
+done
+shopt -u nullglob
+
+# Find the music instance. mpv-mpris takes the plain name "mpv" if it is free
+# and only falls back to "mpv.instance<pid>" when another mpv already holds it,
+# so check which one the music player actually got.
+target="mpv"
+music_pid=$(pgrep -f "title=mpv-music" | head -n 1)
+if [ -n "$music_pid" ] &&
+    playerctl -l 2>/dev/null | grep -qx "mpv.instance$music_pid"; then
+    target="mpv.instance$music_pid"
+fi
+
+was_playing=0
+if [ "$(playerctl -p "$target" status 2>/dev/null)" = "Playing" ]; then
+    was_playing=1
+    playerctl -p "$target" pause 2>/dev/null
+fi
+
+# -append so script-opts set in mpv.conf are kept rather than replaced
+mpv "${script_args[@]}" \
+    --script-opts-append=playlistmanager-write_label=no \
+    "$@"
+
+if [ "$was_playing" = 1 ]; then
+    playerctl -p "$target" play 2>/dev/null
+fi

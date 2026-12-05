@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Keybindings
+Comment=MangoWM keybinding cheat sheet
+Exec=/home/beffiom/.config/userscripts/bin/keybinds -d
+Icon=/home/beffiom/.config/userscripts/share/icons/keybinds.png
+Terminal=false
+Categories=Utility;
+Keywords=keys;keybinds;shortcuts;hotkeys;mango;

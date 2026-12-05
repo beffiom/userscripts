@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# power — lock, log out, reboot or shut down, from the CLI or a vicinae menu.
+# Reboot/shutdown go through sudo, using an askpass helper when there's no
+# terminal to type the password in.
+set -uo pipefail
+
+usage() {
+    cat <<EOF
+power — lock, log out, reboot or shut down
+
+Usage: power [-d] [-y] [COMMAND]
+
+Commands:
+  lock          lock the screen (swaylock)
+  logout        end the MangoWM session
+  reboot        restart the computer
+  shutdown      turn the computer off
+
+  logout, reboot and shutdown ask "Are you sure?" first; -y skips that.
+
+Options:
+  -d            open the vicinae menu
+  -y            don't ask for confirmation
+  -h            show this help
+EOF
+}
+
+notify() { notify-send -a power -u "${2:-normal}" "Power" "$1"; }
+
+ASKPASS_BIN="${SSH_ASKPASS:-}"
+if [ -z "$ASKPASS_BIN" ] || [ ! -x "$ASKPASS_BIN" ]; then
+    for candidate in \
+        /usr/bin/lxqt-openssh-askpass \
+        /usr/libexec/openssh/lxqt-openssh-askpass \
+        /usr/libexec/lxqt-openssh-askpass; do
+        if [ -x "$candidate" ]; then
+            ASKPASS_BIN="$candidate"
+            break
+        fi
+    done
+fi
+
+run_sudo() {
+    if sudo -n true 2>/dev/null; then
+        sudo "$@"
+        return $?
+    fi
+    if ((!MENU)) && [[ -t 0 ]]; then
+        sudo "$@"
+        return $?
+    fi
+    if [ -x "$ASKPASS_BIN" ]; then
+        SUDO_ASKPASS="$ASKPASS_BIN" sudo -A "$@"
+        return $?
+    fi
+    notify "Can't ask for the sudo password: no askpass helper found (install lxqt-openssh-askpass)" critical
+    return 1
+}
+
+do_lock() { pgrep -x swaylock >/dev/null || swaylock -f -i "$HOME/Photos/wallpaper.png"; }
+
+do_logout() {
+    # 1. MangoWM's own IPC quit command
+    if command -v mmsg >/dev/null 2>&1; then
+        mmsg -d quit 2>/dev/null || mmsg -q 2>/dev/null || true
+        sleep 0.3
+    fi
+    # 2. loginctl session/user termination (elogind / systemd-logind)
+    if command -v loginctl >/dev/null 2>&1; then
+        if [ -n "${XDG_SESSION_ID:-}" ]; then
+            loginctl terminate-session "$XDG_SESSION_ID" 2>/dev/null || true
+        fi
+        loginctl terminate-user "$USER" 2>/dev/null || true
+        sleep 0.3
+    fi
+    # 3. fallback: end the compositor directly
+    pkill -TERM -x mango 2>/dev/null || pkill -TERM -x mangowm 2>/dev/null || true
+}
+
+do_action() { # Lock|Logout|Reboot|Shutdown
+    case "$1" in
+    Lock) do_lock ;;
+    Logout) do_logout ;;
+    Reboot) run_sudo reboot ;;
+    Shutdown) run_sudo shutdown -h now ;;
+    esac
+}
+
+# ------------------------------------------------------------ vicinae menu ---
+# Screens for lib/vmenu.sh: Esc on "Are you sure?" goes back to the menu.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+screen_main() {
+    local choice
+    choice=$(printf 'Lock\nLogout\nReboot\nShutdown\n' | vm_pick -n "Power" -p "Power" -s "Power") ||
+        return "$VM_BACK"
+    case "$choice" in
+    Lock) do_lock ;;
+    Logout | Reboot | Shutdown) vm_go screen_confirm "$choice" ;;
+    *) return "$VM_STAY" ;;
+    esac
+}
+
+screen_confirm() { # ACTION
+    [[ "$(printf 'No\nYes\n' | vm_pick -n "Power" -p "$1? Are you sure?" -s "Confirm")" == Yes ]] ||
+        return "$VM_BACK"
+    do_action "$1"
+}
+
+# ------------------------------------------------------------------- main ---
+MENU=0 YES=0 cmd=''
+for a in "$@"; do
+    case $a in
+    -d | --dmenu) MENU=1 ;;
+    -y | --yes) YES=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) cmd=$a ;;
+    esac
+done
+
+if ((MENU)); then
+    vm_nav screen_main
+    exit 0
+fi
+
+case "$cmd" in
+lock) do_lock ;;
+logout | reboot | shutdown)
+    action=${cmd^}
+    if ((!YES)); then
+        read -r -p "$action? Are you sure? [y/N] " ans </dev/tty || exit 1
+        [[ "$ans" == [yY]* ]] || exit 0
+    fi
+    do_action "$action"
+    ;;
+"" | help) usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

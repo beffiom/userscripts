@@ -1,0 +1,719 @@
+#!/usr/bin/env bun
+// articles — articles in your terminal: your feeds and their latest posts, Hacker News and Lobsters by day, the
+// articles you've saved; read in bin/readmd, saved as clean Markdown. Shared parts: lib/media.ts.
+import { Readability } from "@mozilla/readability";
+import { parseHTML } from "linkedom";
+import TurndownService from "turndown";
+import { closeSync, existsSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
+import * as m from "../lib/media.ts";
+
+// ----------------------------------------------------------------- settings ---
+const ARTICLES_DIR = `${m.HOME}/Media/Books/Articles`;  // Feed Name/[YYYY-MM-DD] Title (7m).md; hackernews/, lobsters/, uncategorized/ (add)
+// one feed per line: blog title:::author:::feed address:::language (blog title: the EPUB's, readmd --epub; author: also its folder)
+const FAVORITES = "favorites";  // ARTICLES_DIR/favorites/: a link to each favorite (f), so it isn't stored twice
+const SUBSCRIPTIONS = process.env.ARTICLES_SUBSCRIPTIONS || `${m.ROOT}/data/articles.txt`;
+const FEED_MINUTES = 60;    // how long a feed's newest page is reused before it's fetched again
+const PER_DAY = 20;         // Hacker News and Lobsters: the day's top stories
+const DISCOVER_MINUTES = 10;  // how long a discover list (Tildes, Brutalist Report, Arts & Letters Daily, indieblog.page) is reused
+const INDIEBLOG_NEWEST = 500; // indieblog.page: its blogs' newest posts, this many
+const READING_WPM = 238;    // reading speed for the estimated reading time (Brysbaert 2019, non-fiction)
+const READ = `${m.ROOT}/bin/readmd`;  // the reader
+// orange, white and black
+const COLORS = { accent: "#ff6600", text: "#ffffff", muted: "#a6a6a6", surface: "#1f1f1f", line: "#3a3a3a" };
+Object.assign(m.opts, { name: "articles", pictures: false, icon: "", theme: COLORS, marks: { V: "article" } });
+
+// -------------------------------------------------------------------- items ---
+// An article from a list. ids: a:<feed>:<link> (a feed's), hn:<day>:<id>, lo:<day>:<id>, l:<folder/file> (saved)
+type Item = { id: string; title: string; url: string; t: number; date: string; author: string; folder: string; blog?: string; info?: string; html?: string; guess?: boolean; thread?: string };  // guess: title and date from a sitemap; thread: its Tildes discussion
+type Sub = { name: string; title: string; url: string; line: number };  // name: the author
+// a feed's articles, newest first, kept (feed:URL); next: what to fetch for older ones: n:URL the feed's own rel="next" link,
+// s:CURSOR Substack's archive, w:N WordPress's posts API, m: the site's sitemap, r:N a journal's archive page, N the feed's ?paged=N
+type Rec = { items: Item[]; next?: string; at: number; done?: boolean; v?: number };  // done: paged back to the first post; v: under these rules
+const { hash, view, home, onHome } = m, safe = m.safeName, day = (t: number) => (t ? new Date(t * 1000).toLocaleDateString("sv") : "");
+const host = (u: string) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; } };
+const subscriptions = (): Sub[] => m.records(SUBSCRIPTIONS).map(({ fields: [title = "", name = "", url = ""], line }) => ({ name, title, url, line }));
+const byHash = () => new Map(subscriptions().map((s) => [hash(s.url), s]));
+const item = (sub: Sub, url: string, title: string, t: number, author = "", guess = false, key = url, html?: string): Item =>
+  ({ id: `a:${hash(sub.url)}:${hash(key)}`, title, url, t, date: day(t), author, folder: sub.name, ...(guess && { guess }), ...(html && { html }) });
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+// A date only as precise as the site gives it: 2017-09-04, 2017-09 (a month), 2017 (a year); full(): its first day, for file
+// names and published:; tOf(): its time
+const ymd = (y: string, mo?: string | number, d?: string) => [y, mo && String(mo).padStart(2, "0"), mo && d && d.padStart(2, "0")].filter(Boolean).join("-");
+const full = (d: string) => d && (d + "-01-01").slice(0, 10), tOf = (d: string) => (d ? Date.parse(`${full(d)}T12:00`) / 1000 || 0 : 0);
+const dated = (it: Item, d: string) => Object.assign(it, d && { date: d });
+// an undated item's date from the start of its text, a line of its own, as essays often have: "September 2026", "March 4, 2019",
+// "April 2001, rev. April 2003" (rev May…, corrected…, (rev. …)), "1993"
+const leadDate = (html: string) => {
+  const d = m.plain(html).slice(0, 300).match(new RegExp(`(?:^|\\n) *(?:(${MONTHS.join("|")})(?: (\\d{1,2}),)? )?(\\d{4})(?:,? \\(?(?:rev|corrected)\\b[^\\n]*)? *(?:\\n|$)`));
+  return d ? ymd(d[3], d[1] && MONTHS.indexOf(d[1]) + 1, d[2]) : "";
+};
+const isFeed = (body: string) => /<(rss|feed)[\s>]/.test(body.slice(0, 2000)) || /^\s*\{[\s\S]*"items"\s*:/.test(body.slice(0, 5000));
+export function parseFeed(xml: string, sub: Sub): Item[] {  // RSS, Atom or JSON Feed
+  if (/^\s*\{/.test(xml)) {
+    const j = (() => { try { return JSON.parse(xml); } catch { return {}; } })();
+    return (j.items ?? []).map((x: any) => item(sub, x.url ?? x.external_url ?? "", m.plain(x.title ?? ""),
+      Date.parse(x.date_published ?? x.date_modified ?? "") / 1000 || 0, x.authors?.[0]?.name ?? x.author?.name ?? "")).filter((i: Item) => i.url);
+  }
+  return xml.split(/<item[\s>]|<entry[\s>]/).slice(1).map((x) => {
+    x = x.split(/<\/item>|<\/entry>/)[0];
+    const href = (m.tag(x, "link") || m.attr(x.match(/<link\b[^>]*rel="alternate"[^>]*>/)?.[0] ?? x.match(/<link\b[^>]*>/)?.[0] ?? "", "link", "href")).trim();
+    const link = href && URL.canParse(href, sub.url) ? new URL(href, sub.url).href : href;  // (a relative one: from the feed's address)
+    const pub = Date.parse(m.tag(x, "pubDate") || m.tag(x, "published") || m.tag(x, "updated") || m.tag(x, "dc:date")) / 1000 || 0;
+    const lead = pub ? "" : leadDate(m.tag(x, "description") || m.tag(x, "content") || m.tag(x, "summary")), t = pub || tOf(lead);
+    const home = /^https?:\/\/[^/]+\/?$/.test(link) && (m.tag(x, "id") || m.tag(x, "guid"));  // (a journal on one page: each entry its own text)
+    return dated(item(sub, link, m.plain(m.tag(x, "title")), t, m.plain(m.tag(x, "dc:creator") || m.tag(m.tag(x, "author"), "name") || m.tag(x, "author")), false,
+      home || link, home ? m.tag(x, "content") || m.tag(x, "content:encoded") || m.tag(x, "description") : undefined), lead);
+  }).filter((i) => i.url);
+}
+const substack = (u: string) => host(u).endsWith(".substack.com");
+// A sitemap's addresses that look like the feed's articles (the same site and folders, numbers aside: /2019/05/…)
+const shape = (u: string) => { try { const p = new URL(u); return host(u) + p.pathname.replace(/\/$/, "").split("/").slice(0, -1).join("/").replace(/\d+/g, "#"); } catch { return ""; } };
+const NOT_POSTS = /^\/(about|contact|archives?|privacy|terms|search|subscribe|start-here|tags?|categor(y|ies)|authors?|page\d*|posts?|blog|books?|articles)\/?$/i;
+// an address that's a site's page, not a post: its last part only (posts may be under /blog/…, as their shape already says)
+const notPost = (u: string) => NOT_POSTS.test(`/${new URL(u).pathname.replace(/\/$/, "").split("/").pop()}`);
+const slugTitle = (u: string) => decodeURIComponent(new URL(u).pathname.replace(/\/$/, "").split("/").pop() ?? "")
+  .replace(/\.\w+$/, "").replace(/-[0-9a-f]{6,}$/, "").replace(/[-_]+/g, " ").replace(/^./, (c) => c.toUpperCase());
+const get = async (u: string) => { const r = await m.request(u).catch(() => undefined); return r?.ok ? r.text() : ""; };
+// A blog's archive page (/archives/, /archive/, /blog/, else its home page, as Jekyll's lists every post), with its numbered pages
+// (/blog/page/2/…): its links that look like the feed's articles, dated by a <time datetime> beside each (Ghost's, many themes'),
+// the year, month and day headings above each (Hugo's archive layout: <h3>2026</h3> <h4>November</h4> <p>08</p> <a>Title</a>),
+// else their address (/2011/01/19/…), by address
+const urlDate = (u: string) => { const d = u.match(/\/(\d{4})\/(\d\d)\/(?:(\d\d)\/)?/); return d ? ymd(d[1], d[2], d[3]) : ""; };
+async function archivePage(origin: string, shapes: Set<string>) {
+  type Entry = { url: string; title: string; t: number; date: string; timed?: boolean };
+  const out = new Map<string, Entry>(), at = (e: Entry, date: string) => Object.assign(e, { date, t: tOf(date), timed: true });
+  const RE = new RegExp(`<h\\d[^>]*>\\s*(${MONTHS.join("|")})?\\s*(\\d{4})?\\s*</h\\d>|>\\s*(\\d{1,2})\\s*</|<a\\b[^>]*href="([^"]+)"[^>]*>([^<]{3,})</a>|<time\\b[^>]*datetime="(\\d{4}-\\d\\d-\\d\\d)`, "g");
+  for (const path of ["/archives/", "/archive/", "/blog/", "/"]) {
+    for (let n = 1, url = origin + path; url && n <= 300; n++) {  // (a listing's numbered pages too: /blog/page/2/, …)
+      const html = await get(url), size = out.size;
+      let y = "", mo = "", d = "", held = "", last: Entry | undefined;
+      for (const x of html.matchAll(RE)) {
+        if (x[6]) { if (last && !last.timed) at(last, x[6]); else held = x[6]; continue; }  // (a card's <time>: its post's, before or after)
+        [mo, y, d] = [x[1] ?? (x[2] ? "" : mo), x[2] ?? y, x[3] ?? d];
+        if (!x[4]) continue;
+        const u = new URL(m.decode(x[4]), url).href;
+        if (shapes.has(shape(u)) && !notPost(u)) {
+          const e: Entry = { url: u, title: m.plain(x[5]), t: 0, date: "" };
+          if (held) at(e, held); else Object.assign(e, { date: (y && mo ? ymd(y, MONTHS.indexOf(mo) + 1, d) : "") || urlDate(u) }, { t: 0 });
+          e.t ||= tOf(e.date);
+          out.set(same(u), (last = e));
+          held = "";
+        }
+        d = "";
+      }
+      const next = html.match(new RegExp(`href="([^"]*/page/${n + 1}/?)"`))?.[1];
+      url = next && out.size > size ? new URL(m.decode(next), url).href : "";
+    }
+    if (out.size) break;
+  }
+  return out;
+}
+// Every article the site lists: its sitemap (the title from the address, the date its last change, until it's read), with
+// the titles and dates of its archive page where it has one
+async function sitemap(sub: Sub, known: Item[]): Promise<Item[]> {
+  const origin = new URL(sub.url).origin;
+  const maps = m.uniq([...(await get(`${origin}/robots.txt`)).matchAll(/^sitemap:\s*(\S+)/gim)].map((x) => x[1]).concat(["sitemap.xml", "wp-sitemap.xml", "sitemap_index.xml"].map((f) => `${origin}/${f}`)));
+  const shapes = new Set(known.map((i) => shape(i.url))), found: Item[] = [];
+  for (let i = 0; i < maps.length && i < 60; i++) {  // (an index lists more sitemaps: not its tags, categories, authors, pages)
+    const x = await get(maps[i]), locs = (t: string) => [...t.matchAll(/<loc>\s*([^<]+?)\s*<\/loc>/g)].map((l) => m.decode(l[1]));
+    if (/<sitemapindex/.test(x)) maps.push(...locs(x).filter((u) => !maps.includes(u) && !/(tag|categor|author|page|attachment|product|user)[\w-]*[-_.]?(sitemap|\d)|sitemap[-_]pages/i.test(u)));
+    else for (const u of x.split(/<url>/).slice(1)) {
+      const [loc] = locs(u);
+      if (!loc || !shapes.has(shape(loc)) || new URL(loc).pathname.length < 2 || notPost(loc)) continue;
+      found.push(dated(item(sub, loc, slugTitle(loc), tOf(urlDate(loc)) || Date.parse(m.tag(u, "lastmod")) / 1000 || 0, "", true), urlDate(loc)));
+    }
+  }
+  const withDates = found.some((i) => i.t) ? found.filter((i) => i.t) : found, arch = await archivePage(origin, shapes);  // (undated: pages, not articles)
+  for (const i of withDates) {
+    const a = arch.get(same(i.url));
+    if (a && arch.delete(same(i.url))) Object.assign(i, { title: a.title }, a.t && { t: a.t, date: a.date, guess: undefined });
+  }
+  return [...withDates, ...[...arch.values()].filter((a) => a.t).map((a) => dated(item(sub, a.url, a.title, a.t), a.date))];  // (undated: its menu)
+}
+// A journal on one page (Ran Prieur's: every feed entry links to the home page), archived in numbered pages (archives/001.html…,
+// a quarter each, "October - December, 2026"): a page's days ("<p>October 1. …"), each one an entry; its text kept apart (feed:html:ID)
+function journalPage(sub: Sub, url: string, html: string) {
+  const head = html.match(/<h3>([^<]*)<\/h3>/)?.[1] ?? "", years = head.match(/\d{4}/g) ?? [], first = MONTHS.findIndex((mo) => head.includes(mo));
+  const days = [...html.matchAll(new RegExp(`<p>((?:\\s*<a [^>]*>[^<]*</a>)*\\s*(?:<br>\\s*)?)(${MONTHS.join("|")}) (\\d{1,2})\\.`, "g"))], end = html.lastIndexOf("<h5>");
+  return days.map((d, i) => {
+    const chunk = "<p>" + html.slice(d.index! + 3 + d[1].length, days[i + 1]?.index ?? (end > d.index! ? end : html.length)), mo = MONTHS.indexOf(d[2]);
+    const y = years.length > 1 && mo < first ? years.at(-1) : years[0], at = `${url}#${d[1].match(/name="([^"]+)"/)?.[1] ?? `${d[2]}-${d[3]}`}`;
+    const text = m.plain(chunk), title = text.length > 80 ? `${text.slice(0, text.lastIndexOf(" ", 80))}…` : text;  // (cut at a word)
+    const it = item(sub, at, title, Date.parse(`${d[2]} ${d[3]}, ${y} 12:00`) / 1000 || 0);
+    m.cache.put(`feed:html:${it.id}`, chunk);
+    return it;
+  });
+}
+async function fetchPage(sub: Sub, next?: string, known: Item[] = []): Promise<{ items: Item[]; next?: string }> {  // the feed, or older articles
+  if (next?.startsWith("w:")) {  // WordPress's posts API, 100 at a time (none: the sitemap)
+    const n = +next.slice(2), r = await m.request(`${new URL(sub.url).origin}/wp-json/wp/v2/posts?per_page=100&page=${n}&_fields=link,title,date_gmt`).catch(() => undefined);
+    const posts = r?.ok ? await r.json().catch(() => null) : null;
+    if (!Array.isArray(posts)) return n === 1 ? fetchPage(sub, "m:", known) : { items: [] };
+    return { next: n < +(r!.headers.get("x-wp-totalpages") ?? 0) ? `w:${n + 1}` : undefined,
+      items: posts.map((p) => item(sub, p.link, m.plain(p.title?.rendered ?? ""), Date.parse(`${p.date_gmt}Z`) / 1000 || 0)) };
+  }
+  if (next?.startsWith("r:")) {  // a journal's archive pages, newest first
+    const dir = `${new URL(sub.url).origin}/archives/`, n = +next.slice(2) || Math.max(0, ...[...(await get(dir)).matchAll(/href="(\d+)\.html"/g)].map((x) => +x[1]));
+    const page = `${dir}${String(n).padStart(3, "0")}.html`;
+    return n ? { items: journalPage(sub, page, await get(page)), next: n > 1 ? `r:${n - 1}` : undefined } : { items: [] };
+  }
+  if (next === "m:") {  // the sitemap (none: ?paged=, for a WordPress feed without either)
+    const found = await sitemap(sub, known);
+    return found.length ? { items: found } : fetchPage(sub, "2", known);
+  }
+  if (next?.startsWith("s:")) {  // Substack's archive, 12 at a time
+    const j = await m.json(`${new URL(sub.url).origin}/api/v1/archive?sort=new&limit=12${next.length > 2 ? `&cursor=${encodeURIComponent(next.slice(2))}` : ""}`);
+    return { next: j.nextCursor ? `s:${j.nextCursor}` : undefined, items: (j.posts ?? []).map((p: any) => {
+      const t = Date.parse(p.post_date) / 1000 || 0;
+      return item(sub, p.canonical_url, p.title ?? "", t, p.publishedBylines?.[0]?.name ?? "");
+    }) };
+  }
+  const r = await m.request(next?.startsWith("n:") ? next.slice(2) : next ? `${sub.url}${sub.url.includes("?") ? "&" : "?"}paged=${next}` : sub.url);
+  const xml = r.ok ? await r.text() : "", link = xml.split(/<item[\s>]|<entry[\s>]/)[0].match(/<(?:atom:)?link\b[^>]*\brel=["']next["'][^>]*>/)?.[0];
+  if (!isFeed(xml)) return { items: [] };
+  const more = link && m.decode(link.match(/href=["']([^"']+)/)?.[1] ?? "");  // (a paged feed, RFC 5005: e.g. HEY World's)
+  const items = parseFeed(xml, sub), journal = items.length && items.every((i) => /^https?:\/\/[^/]+\/?$/.test(i.url));
+  return { items, next: more ? `n:${new URL(more, sub.url).href}` : /^\d+$/.test(next ?? "") ? String(+next! + 1) : next ? undefined : substack(sub.url) ? "s:" : journal ? "r:" : "w:1" };
+}
+const recKey = (sub: Sub) => `feed:${sub.url}`;
+const same = (u: string) => u.replace(/^https?:\/\/(www\.)?/, "").replace(/\?[^#]*/, "").replace(/\/(?=#|$)/, "").toLowerCase();  // (http or https, www, a last /)
+const merge = (rec: Rec, items: Item[]) => {  // the ones not listed yet, all newest first; how many were new
+  const was = new Map(rec.items.map((i) => [i.id, i]));
+  for (const i of items) { const w = was.get(i.id); if (i.t && w && (!w.t || w.t === i.t || (w.guess && !i.guess))) Object.assign(w, { t: i.t, date: i.date, guess: i.guess }); }  // (a date found later)
+  const known = new Set(rec.items.flatMap((i) => [i.id, same(i.url)])), fresh = items.filter((i) => !known.has(i.id) && !known.has(same(i.url)) && known.add(same(i.url)));
+  rec.items = [...rec.items, ...fresh].sort((a, b) => b.t - a.t);
+  return fresh.length;
+};
+async function feedRec(sub: Sub, refresh = true): Promise<Rec> {  // its newest page fetched at most every FEED_MINUTES
+  const rec: Rec = m.cache.get(recKey(sub)) ?? { items: [], next: undefined, at: 0 };
+  if (refresh && Date.now() / 1000 - rec.at > FEED_MINUTES * 60) {
+    const first = await fetchPage(sub).catch(() => undefined);
+    if (first?.items.length) {
+      if (!rec.items.length) rec.next = first.next;
+      merge(rec, first.items);
+      rec.at = Date.now() / 1000;
+      m.cache.put(recKey(sub), rec);
+    }
+  }
+  return rec;
+}
+// Older articles, back to the first post (a feed's page in the background, or refresh): the feed's rel="next" pages, Substack's
+// archive or WordPress's API to their end; else the site's sitemap; else ?paged= pages until one has nothing new (a feed that
+// ignores it repeats its first page). A feed paged under older rules (v below RULES), or cut short by a failed request, starts
+// over: raise RULES whenever these ways of finding older articles change, and the next refresh pages every feed again once.
+const RULES = 5;  // (2: rel="next", WordPress's API, sitemaps; 3: the home page as an archive, dates from an article's text; 4: a month's;
+                  // 5: sitemaps working again, /blog/ and numbered listing pages with <time> dates)
+async function growFeed(sub: Sub, tick: () => Promise<void>, still: () => boolean) {
+  const rec = await feedRec(sub);
+  if (rec.v !== RULES || (!rec.done && !rec.next)) {  // (or a request failed last time)
+    const first = await fetchPage(sub).catch(() => undefined);
+    if (first) Object.assign(rec, { next: first.next, done: false, v: RULES });
+  }
+  while (rec.next && still()) {
+    const page = await fetchPage(sub, rec.next, rec.items).catch(() => ({ items: [] as Item[], next: undefined }));
+    const fresh = merge(rec, page.items);
+    rec.next = page.items.length && (fresh || /^[snwr]:/.test(rec.next)) ? page.next : undefined;
+    rec.done = !rec.next && !!page.items.length;  // (a failed request: tried again next time)
+    m.cache.put(recKey(sub), rec);
+    await tick();
+  }
+  return rec;
+}
+// Hacker News and Lobsters: a day's top PER_DAY (kept; today's for 10 minutes)
+const today = () => new Date().toLocaleDateString("sv");
+const shift = (d: string, n: number) => new Date(Date.parse(`${d}T12:00`) + n * 864e5).toLocaleDateString("sv");
+const bounds = (d: string) => [Date.parse(`${d}T00:00`) / 1000, Date.parse(`${shift(d, 1)}T00:00`) / 1000];
+async function daily(kind: "hn" | "lo", d: string, get: (a: number, b: number) => Promise<Item[]>): Promise<Item[]> {
+  const key = `${kind}:${d}`, hit = m.cache.get(key), now = Date.now() / 1000, [a, b] = bounds(d);
+  if (hit && (hit.final || now - hit.at < 600)) return hit.items;
+  const items = await get(a, b);
+  m.cache.put(key, { items, at: now, final: now > b + 3600 });
+  return items;
+}
+const hn = (d: string) => daily("hn", d, async (a, b) =>  // Algolia's HN search, by points
+  ((await m.json(`https://hn.algolia.com/api/v1/search?tags=story&numericFilters=created_at_i>=${a},created_at_i<${b}&hitsPerPage=${PER_DAY}`)).hits ?? [])
+    .map((h: any): Item => ({ id: `hn:${d}:${h.objectID}`, title: h.title ?? "", url: h.url || `https://news.ycombinator.com/item?id=${h.objectID}`,
+      t: h.created_at_i, date: day(h.created_at_i), author: h.author ?? "", folder: "hackernews", html: h.story_text ?? undefined,
+      info: [host(h.url ?? "") || "Hacker News", `▲ ${h.points ?? 0}`, `${h.num_comments ?? 0} comments`].join(" · ") })));
+const lobsters = (d: string) => daily("lo", d, async (a, b) => {  // no listing by day: the newest pages back past it, by score
+  const found: any[] = [];
+  for (let p = 1; p <= 80; p++) {
+    let page: any[] = m.cache.get(`lop:${p}`, 600);
+    if (!page) m.cache.put(`lop:${p}`, (page = await m.json(`https://lobste.rs/newest/page/${p}.json`)));
+    const ts = page.map((s) => Date.parse(s.created_at) / 1000);
+    found.push(...page.filter((_, i) => ts[i] >= a && ts[i] < b));
+    if (!page.length || Math.min(...ts) < a) break;
+  }
+  return found.sort((x, y) => y.score - x.score).slice(0, PER_DAY).map((s): Item => {
+    const t = Date.parse(s.created_at) / 1000;
+    return { id: `lo:${d}:${s.short_id}`, title: s.title, url: s.url || s.comments_url, t, date: day(t), author: s.submitter_user ?? "", folder: "lobsters",
+      html: s.url ? undefined : s.description, info: [host(s.url) || "Lobsters", `▲ ${s.score}`, `${s.comment_count} comments`, (s.tags ?? []).join(" ")].join(" · ") };
+  });
+});
+async function items(ids: string[]) {  // id -> item, from its feed's or day's list
+  const subs = byHash(), lists = new Map<string, Item[]>(), out: Record<string, Item> = {};
+  for (const id of ids) {
+    const [kind, k] = id.split(":"), key = `${kind}:${k}`;
+    if (!lists.has(key)) lists.set(key, kind === "a" ? (subs.get(k) ? (await feedRec(subs.get(k)!, false)).items : []) : m.cache.get(key)?.items ?? []);
+    const it = lists.get(key)!.find((i) => i.id === id), sub = kind === "a" && subs.get(k);
+    if (it) out[id] = sub ? { ...it, folder: sub.name, blog: sub.title } : it;  // (its feed's now: a change reaches what's cached)
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ saved articles ---
+const folderFiles = new Map<string, string[]>();
+const filesIn = (folder: string) => folderFiles.get(folder) ?? folderFiles.set(folder,
+  existsSync(join(ARTICLES_DIR, folder)) ? readdirSync(join(ARTICLES_DIR, folder)).filter((f) => f.endsWith(".md")) : []).get(folder)!;
+// A saved article is found by its address (front matter `source:`, read from the top of each file once), so two posts
+// with one title ("Links") aren't taken for each other and a title changed later still finds it; by title only for a
+// file without one
+const bare = (u: string) => u.replace(/^https?:\/\/(www\.)?/, "").replace(/[/#]+$/, "");
+const folderSources = new Map<string, Map<string, string>>();  // folder -> bare address -> file
+const sourcesIn = (folder: string) => folderSources.get(folder) ?? folderSources.set(folder, new Map(filesIn(folder).flatMap((f): [string, string][] => {
+  const head = Buffer.alloc(2048), fd = openSync(join(ARTICLES_DIR, folder, f), "r"), n = readSync(fd, head, 0, 2048, 0);
+  closeSync(fd);
+  const src = head.toString("utf8", 0, n).match(/^---\n[\s\S]*?^source: (".*")$/m)?.[1];
+  try { return src ? [[bare(JSON.parse(src)), f]] : []; } catch { return []; }
+}))).get(folder)!;
+const savedPath = (it: Item) => {  // its file if saved (the reading time in the name isn't known before)
+  const folder = safe(it.folder), bySource = sourcesIn(folder), mine = new Set(bySource.values());
+  const f = bySource.get(bare(it.url)) ?? filesIn(folder).find((f) => !mine.has(f) && f.match(LOCAL)?.[2] === safe(it.title));
+  return f && join(ARTICLES_DIR, folder, f);
+};
+const local = () => (existsSync(ARTICLES_DIR) ? readdirSync(ARTICLES_DIR, { withFileTypes: true }) : []).filter((d) => d.isDirectory() && d.name !== FAVORITES)
+  .flatMap((d) => filesIn(d.name).map((f) => `l:${d.name}/${f}`)).sort((a, b) => b.split("/").pop()!.localeCompare(a.split("/").pop()!));
+// Favorites: f links a saved article into favorites/ under its own name (f again unlinks it); readmd follows the link,
+// so a favorite reads, shows its pictures and keeps its highlights just as the article itself does
+const FAVS = join(ARTICLES_DIR, FAVORITES), real = (p: string) => { try { return realpathSync(p); } catch { return ""; } };
+const favorites = () => filesIn(FAVORITES).filter((f) => real(join(FAVS, f))).sort((a, b) => b.localeCompare(a)).map((f) => `l:${FAVORITES}/${f}`);
+const isFavorite = (path?: string) => !!path && real(join(FAVS, basename(path))) === real(path);
+const favoritesView = () => view("local", "Favorites", favorites(), { favs: true });
+async function favorite(s: m.State, id: string) {
+  const v = s.stack.at(-1)!, it = id.startsWith("l:") ? undefined : (await items([id]))[id];
+  const path = it ? savedPath(it) : real(join(ARTICLES_DIR, id.slice(2))), link = path && join(FAVS, basename(path));
+  if (!path || !link) return void (s.notice = "not saved yet: D downloads it, then f");
+  const title = basename(path).match(LOCAL)?.[2] ?? basename(path);
+  folderFiles.delete(FAVORITES);
+  if (isFavorite(path)) {
+    unlinkSync(link);
+    if (v.favs) v.ids = v.ids.filter((x) => x !== id);
+    return void (s.notice = `no longer a favorite: ${title}`);
+  }
+  if ((() => { try { return lstatSync(link); } catch { return; } })()) return void (s.notice = `another favorite is named ${basename(path)}`);
+  mkdirSync(FAVS, { recursive: true });
+  symlinkSync(relative(FAVS, path), link);
+  s.notice = `★ favorite: ${title}`;
+}
+const BYLINE_DATE = /^\*((?:[A-Z][a-z]+ (?:\d{1,2}, )?)?\d{4}|date unknown)\*\\?$/m;  // (as precise as it was known)
+const LOCAL = /^\[(?:(\d{4}-\d\d-\d\d)|undated)\] (.*?)(?: \(([^)]*)\))?\.md$/;  // [date or undated] title (reading time).md
+
+// --------------------------------------------------------------- extraction ---
+// Firefox's Reader View (Readability) on the page, then Markdown (turndown; links listed at the end, so the text
+// wraps evenly in the reader). A text post (Ask HN…) is its own text.
+const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-", emDelimiter: "*",
+  linkStyle: "referenced", linkReferenceStyle: "full" });
+type Article = { title: string; author: string; date: string; url: string; md: string };
+async function extract(url: string, html?: string): Promise<Article> {
+  let r: ReturnType<Readability["parse"]> = null;
+  if (!html) {
+    const res = await m.request(url);
+    if (!res.ok) throw new Error(`${res.status} from ${host(url)}`);
+    if (!/html/.test(res.headers.get("content-type") ?? "html")) throw new Error(`not a web page (${res.headers.get("content-type")})`);
+    const { document } = parseHTML(await res.text()), abs = (u: string) => { try { return new URL(u, url).href; } catch { return u; } };
+    for (const a of document.querySelectorAll("a[href]")) a.setAttribute("href", abs(a.getAttribute("href")!));
+    for (const img of document.querySelectorAll("img")) {  // (lazy-loaded pictures keep the real one in data-src)
+      const src = img.getAttribute("data-src") || img.getAttribute("src");
+      if (src) img.setAttribute("src", abs(src));
+    }
+    r = new Readability(document as any).parse();
+    if (!r?.content) throw new Error("no article found on the page");
+  }
+  const md = turndown.turndown(html ?? r!.content!).replace(/\n{3,}/g, "\n\n").trim();
+  return { title: r?.title?.trim() ?? "", author: r?.byline?.trim() ?? "", date: r?.publishedTime?.slice(0, 10) ?? "", url, md };
+}
+const minutes = (md: string) => Math.max(1, Math.ceil((md.replace(/^\[\d+\]: .*$/gm, "").match(/[\p{L}\p{N}]+/gu) ?? []).length / READING_WPM));
+const readingTime = (md: string, min = minutes(md)) =>  // 7m, 1h 05m (rounded up)
+  min >= 60 ? `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, "0")}m` : `${min}m`;
+// The text tidied: pictures out of their links (real alt text as a caption below, unless the next paragraph says
+// it), sign-up and share lines at either end dropped, a heading repeating the title dropped, the other headings put under the title (# → ##)
+const JUNK = /^(subscribe|share|sign up|follow|thanks for reading|leave a comment|restack|join)\b|^\W*$|^home\s*[»›>/]/i;  // (home » blog »: a breadcrumb)
+function tidy(md: string, title: string) {
+  const plain = (p = "") => p.replace(/!?\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])/g, "$1").replace(/[*_`#>\\-]/g, "").replace(/\s+/g, " ").trim();
+  const junk = (p?: string) => p !== undefined && !p.includes("![") && plain(p).length <= 80 && JUNK.test(plain(p));
+  const defs = md.match(/(?:^|\n\n)((?:\[[^\]]+\]: .*(?:\n|$))+)$/)?.[1] ?? "";  // (the links' addresses, at the end)
+  const paras = md.slice(0, md.length - defs.length).replace(/\[(!\[[^\]]*\]\([^)]+\))\](?:\([^)]*\)|\[[^\]]*\])/g, "$1").split(/\n{2,}/);
+  while (junk(paras[0])) paras.shift();
+  while (junk(paras.at(-1))) paras.pop();
+  if (/^#{1,6}\s/.test(paras[0] ?? "") && plain(paras[0]).toLowerCase() === plain(title).toLowerCase()) paras.shift();
+  return paras.flatMap((p, i) => {
+    const alt = p.match(/^!\[([^\]]+)\]\([^)]+\)$/)?.[1].trim() ?? "";
+    const caption = /\s/.test(alt) && !/\.(png|jpe?g|gif|webp|svg|avif)$/i.test(alt) && !plain(paras[i + 1]).includes(plain(alt));
+    return caption ? [p, `*${alt}*`] : [p];
+  }).concat(defs ? [defs.trimEnd()] : []).join("\n\n").replace(/^# /gm, "## ");
+}
+// The file: a header block (front matter: what readmd and the clippings take the title and author from), the
+// title, the byline (author, date, reading time: a line each), a rule, the text
+const page = (fields: Record<string, string>, by: string[], body: string) =>  // (a JSON string is a YAML one)
+  `---\n${Object.entries(fields).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n")}\n---\n\n# ${fields.title}\n\n` +
+  `${by.filter(Boolean).join("\\\n")}\n\n---\n\n${body}\n`;
+const text = (a: Article, feed: string, saved = today(), min = minutes(a.md)) => page(
+  { title: a.title, author: a.author, feed, published: full(a.date), saved, reading: readingTime(a.md, min), source: a.url },
+  [a.author && `**${a.author}**`, `*${m.longDate(a.date)}*`, `*${min >= 60 ? `${Math.floor(min / 60)} h ${min % 60} min` : `${min} min`} read*`],
+  tidy(a.md, a.title));
+async function article(it: Item): Promise<Article> {  // the item's title, date and (else) author win over the page's (not a guess's)
+  const a = await extract(it.url, it.html ?? m.cache.get(`feed:html:${it.id}`)), g = it.guess;
+  const author = subscriptions().some((x) => x.name === it.folder) ? it.folder : a.author || it.author;  // (a feed's: its name, not what the site says)
+  const out = { ...a, title: (g && a.title) || it.title || a.title, date: (g && a.date) || it.date || a.date, author };  // (none: "date unknown")
+  const sub = g && byHash().get(it.id.split(":")[1]), rec: Rec | undefined = sub ? m.cache.get(recKey(sub)) : undefined, x = rec?.items.find((i) => i.id === it.id);
+  if (x) {  // a guess corrected in the list (and kept), now the page is read
+    Object.assign(x, { title: out.title, date: out.date, t: tOf(out.date) || x.t, guess: undefined });
+    m.cache.put(recKey(sub as Sub), { ...rec, items: rec!.items.sort((a, b) => b.t - a.t) });
+  }
+  return out;
+}
+// the article's pictures, saved into the folder's img/ (named by their address, so each is fetched once) and linked
+// there relatively; one that can't be fetched keeps its web address
+const IMAGE_TYPES: Record<string, string> = { png: "png", jpeg: "jpg", jpg: "jpg", gif: "gif", webp: "webp", "svg+xml": "svg", avif: "avif" };
+async function localImages(md: string, dir: string) {
+  const srcs = m.uniq([...md.matchAll(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/g)].map((x) => x[1]));
+  const local = new Map<string, string>();
+  await Promise.all(srcs.map(async (src) => {
+    try {
+      const res = await m.request(src, { headers: { Accept: "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5" } });
+      const ext = IMAGE_TYPES[(res.headers.get("content-type") ?? "").match(/^image\/([\w+.-]+)/)?.[1] ?? ""];
+      if (!res.ok || !ext) return;
+      const name = `img/${hash(src)}.${ext}`;
+      mkdirSync(join(dir, "img"), { recursive: true });
+      if (!existsSync(join(dir, name))) writeFileSync(join(dir, name), Buffer.from(await res.arrayBuffer()));
+      local.set(src, name);
+    } catch {}
+  }));
+  return md.replace(/(!\[[^\]]*\]\()(https?:\/\/[^)\s]+)((?:\s+"[^"]*")?\))/g, (all, pre, src, end) => local.has(src) ? `${pre}${local.get(src)}${end}` : all);
+}
+async function write(a: Article, folder: string, blog = folder) {  // into ARTICLES_DIR/folder, with its pictures; its path
+  const dir = join(ARTICLES_DIR, safe(folder)), name = (n = 1) => `[${full(a.date) || "undated"}] ${safe(a.title)}${n > 1 ? ` (${n})` : ""} (${readingTime(a.md)}).md`;
+  mkdirSync(dir, { recursive: true });
+  // a name another article has (same date, title and length, another address: Wall Street Playboys' two "Passive
+  // Income"s) gets " (2)", " (3)"… after its title, never written over; the same article's file is replaced
+  const taken = (p: string) => existsSync(p) && sourcesIn(safe(folder)).get(bare(a.url)) !== basename(p);
+  let path = join(dir, name());
+  for (let n = 2; taken(path); n++) path = join(dir, name(n));
+  writeFileSync(path + ".part", text({ ...a, md: await localImages(a.md, dir) }, blog));
+  renameSync(path + ".part", path);
+  return path;
+}
+
+// ------------------------------------------------------------------ entries ---
+const { bold, reset } = m.C, muted = (t: string) => m.paint("muted", t), accent = (t: string) => m.paint("accent", t);
+async function entries(v: m.View, ids: string[], s: m.State): Promise<m.Entry[]> {
+  const w = m.textWidth(0), marked = new Set(s.marks.map((x) => x[0]));
+  if (v.kind === "subs") {
+    const subs = byHash();
+    return Promise.all(ids.map(async (id) => {
+      const sub = subs.get(id.slice(2))!, rec = await feedRec(sub, false);
+      return { id, picCols: 0, lines: [`${bold}${m.fit(sub.title, w)}${reset}`, muted(m.fit(`${sub.name} · ${host(sub.url)}`, w)),
+        muted(rec.items.length ? `${rec.items.length} articles${rec.next ? "+" : ""} · newest ${m.longDate(rec.items[0].date)}` : "not loaded yet"), ""] };
+    }));
+  }
+  if (v.kind === "local") return ids.map((id) => {
+    const [, date = "", title = id, time = ""] = id.split("/").pop()!.match(LOCAL) ?? [];
+    const path = real(join(ARTICLES_DIR, id.slice(2))), fav = isFavorite(path) ? ` ${accent("★")}` : "";
+    const shown = (() => { try { return readFileSync(path, "utf8").slice(0, 2000).match(BYLINE_DATE)?.[1]; } catch { return; } })();
+    return { id, picCols: 0, lines: [`${bold}${m.fit(title, w)}${reset}`, muted(basename(dirname(path))), muted(shown ?? m.longDate(date)), muted(time && `~${time}`) + fav] };
+  });
+  const its = await items(ids);
+  return ids.filter((id) => its[id]).map((id) => {
+    const it = its[id], mk = marked.has(id) ? `${accent("●")} ` : "", saved = savedPath(it);
+    return { id, picCols: 0, lines: [`${mk}${bold}${m.fit(it.title, w - (mk ? 2 : 0))}${reset}`,
+      muted(m.fit(it.info ?? (v.kind === "feed" ? it.author || host(it.url) : it.folder), w)), muted(m.longDate(it.date)), saved ? accent(isFavorite(saved) ? "✓ saved ★" : "✓ saved") : ""] };
+  });
+}
+
+// -------------------------------------------------------------------- views ---
+const isArticles = (v: m.View) => ["latest", "feed", "hn", "lo", "discover", "marks"].includes(v.kind);
+async function latest() {  // every feed's articles, newest first
+  const recs = await Promise.all(subscriptions().map((s) => feedRec(s)));
+  return view("latest", "Latest", recs.flatMap((r) => r.items).sort((a, b) => b.t - a.t).map((i) => i.id), { paged: true });
+}
+const subsView = () => view("subs", "Subscriptions", subscriptions().map((s) => `s:${hash(s.url)}`));
+// A feed's page: all its articles (the newest page at once, older ones in the background while it's open), oldest first;
+// s sorts it, in a box: by date or alphabetically (● the one in use), r turns the highlighted one round, ENTER picks it
+const ORDERS: Record<string, [(a: Item, b: Item) => number, string, string, string]> = {
+  date: [(a, b) => (a.t || 4e9) - (b.t || 4e9), "Oldest First", "Newest First", "Date"],
+  title: [(a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" }), "A→Z", "Z→A", "Alphabetical"] };
+function order(v: m.View, items: Item[]) {
+  const [cmp, up, down] = ORDERS[v.sort];
+  Object.assign(v, { ids: [...items].sort((a, b) => (v.rev ? -cmp(a, b) : cmp(a, b))).map((i) => i.id), title: `${v.blog} › ${v.rev ? down : up}` });
+}
+async function feedView(sub: Sub) {
+  const v = view("feed", "", [], { url: sub.url, grow: `feed:${sub.url}`, blog: sub.title, sort: "date", rev: false });
+  order(v, (await feedRec(sub)).items);
+  return v;
+}
+async function sortFeed(s: m.State) {  // (the list from its start)
+  const v = s.stack.at(-1)!, sub = subscriptions().find((x) => x.url === v.url), keys = Object.keys(ORDERS);
+  const rev: Record<string, boolean> = { date: false, title: false, [v.sort]: v.rev };  // (the other one as it starts)
+  const i = await m.chooseBox("Sort", `Sort ${v.blog} by:`, () => keys.map((k) => `${k === v.sort ? "●" : " "} ${ORDERS[k][3]} (${ORDERS[k][rev[k] ? 2 : 1]})`),
+    keys.indexOf(v.sort), "r reverse · ENTER pick · ESC cancel", { r: (at) => void (rev[keys[at]] = !rev[keys[at]]) });
+  if (i === undefined) return;
+  Object.assign(v, { sort: keys[i], rev: rev[keys[i]], pos: 1 });
+  if (sub) order(v, (await feedRec(sub, false)).items);
+}
+// ----------------------------------------------------------------- discover ---
+// SUBSCRIPTIONS' [discover] section: name:::address:::only. The site, by its address: Hacker News and Lobsters (the day's top,
+// h/l days), Tildes (a listing: ?order=votes&period=1d, 7d, all), Brutalist Report (a topic: its last 24 hours; only: the
+// sources kept, as it names them, comma-separated), Arts & Letters Daily (Articles of Note), indieblog.page (its blogs' newest)
+type Disc = { name: string; url: string; only: string; line: number };
+const discovers = (): Disc[] => m.records(SUBSCRIPTIONS, "discover").map(({ fields: [name = "", url = "", only = ""], line }) => ({ name, url, only, line }));
+const SITES: Record<string, string> = { "news.ycombinator.com": "hackernews", "lobste.rs": "lobsters", "tildes.net": "tildes",
+  "brutalist.report": "brutalist", "aldaily.com": "aldaily", "indieblog.page": "indieblog" };  // (its folder, for downloads)
+const site = (u: string) => SITES[host(u)] ?? "";
+const siteCheck = (u: string) => m.urlCheck(u) || (site(u) ? "" : `articles can't read ${host(u)} (only ${Object.keys(SITES).join(", ")})`);
+const FIREFOX = { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0", Accept: "text/html,application/xhtml+xml",
+  "Accept-Language": "en-US,en;q=0.5" };  // (Arts & Letters Daily turns away a bare "Mozilla/5.0")
+const browse = async (u: string) => { const r = await m.request(u, { headers: FIREFOX }).catch(() => undefined); return r?.ok ? r.text() : ""; };
+const AGE: Record<string, number> = { m: 60, h: 3600, d: 86400 }, letters = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+async function discoverItems(d: Disc): Promise<Item[]> {  // a discover feed's list, in its own order (kept DISCOVER_MINUTES)
+  const kind = site(d.url);
+  if (kind === "hackernews" || kind === "lobsters") return (kind === "hackernews" ? hn : lobsters)(today());
+  const key = `x:${hash(d.url + d.only)}`, hit = m.cache.get(key), now = Date.now() / 1000;
+  if (hit && now - hit.at < DISCOVER_MINUTES * 60) return hit.items;
+  const text = await browse(kind === "indieblog" ? "https://indieblog.page/export" : d.url), list: Item[] = [];
+  const add = (url: string, title: string, t: number, author: string, info: string, thread?: string) =>
+    list.push({ id: `${key}:${hash(url)}`, title, url, t, date: day(t), author, folder: kind, info, ...(thread && { thread }) });
+  if (kind === "tildes") for (const [, attrs, a] of text.matchAll(/<article\b([^>]*)>([\s\S]*?)<\/article>/g)) {  // title, its link (or its discussion)
+    const [, href = "", title = ""] = a.match(/class="topic-title">\s*<a\s+href="([^"]+)"[^>]*>([^<]*)/) ?? [];
+    const abs = (u: string) => new URL(m.decode(u), "https://tildes.net").href, talk = a.match(/topic-info-comments">\s*<a\s+href="([^"]+)"/)?.[1] ?? href;
+    if (href) add(abs(href), m.plain(title), Date.parse(a.match(/datetime="([^"]+)"/)?.[1] ?? "") / 1000 || now,
+      attrs.match(/data-topic-posted-by="([^"]*)"/)?.[1] ?? "", [m.plain(a.match(/class="link-group"[^>]*>([^<]*)/)?.[1] ?? ""),
+        `▲ ${a.match(/topic-voting-votes">(\d+)/)?.[1] ?? 0}`, `${a.match(/<span>(\d+) comments?<\/span>/)?.[1] ?? 0} comments`].join(" · "), abs(talk));
+  }
+  if (kind === "brutalist") for (const block of text.split("<h3>").slice(1)) {  // a source's headlines, each "[3h]" old
+    const source = m.plain(block.match(/^<a[^>]*>([^<]*)/)?.[1] ?? ""), only = d.only.split(",").map(letters).filter(Boolean);
+    if (only.length && !only.includes(letters(source))) continue;
+    for (const [, u, title, n, unit] of block.matchAll(/<li><a href="([^"]+)">([^<]*)<\/a>\s*\[(\d+)([mhd])\]/g))
+      add(m.decode(u), m.plain(title), now - +n * AGE[unit], source, `${source} · ${n}${unit} ago`);
+  }
+  if (kind === "aldaily") for (const [, when, blurb, u] of text.matchAll(/<p><a href="\/articles-of-note\/[^"]*">([^<]+)<\/a>\s*\|\s*([\s\S]*?)<a href="([^"]+)">more/g)) {
+    const [mo = "", rest = ""] = when.replace(/\./g, "").trim().split(/ (.*)/);  // "Dec. 1, 2026", "Sept. 9, 2026"
+    add(m.decode(u), m.plain(blurb).replace(/\.{3}\s*$/, "…"), Date.parse(`${mo.slice(0, 3)} ${rest} 12:00`) / 1000 || now, "", host(m.decode(u)));
+  }
+  if (kind === "indieblog") for (const b of ((() => { try { return JSON.parse(text); } catch { return []; } })() as any[])
+    .filter((b) => b.itemurl && b.published && b.published < now + 3600).sort((a, b) => b.published - a.published).slice(0, INDIEBLOG_NEWEST))
+    add(b.itemurl, m.plain(b.itemtitle || host(b.itemurl)), b.published, m.plain(b.feedtitle ?? ""), m.plain(b.feedtitle || host(b.itemurl)));
+  if (kind === "brutalist") list.sort((a, b) => b.t - a.t);  // (newest first, whichever source)
+  if (list.length) m.cache.put(key, { items: list, at: now });
+  return list.length ? list : hit?.items ?? [];
+}
+// A discover feed's list (Hacker News, Lobsters: their days, h/l); Tildes: ENTER its discussion, o the article
+async function discoverView(d: Disc) {
+  const kind = site(d.url);
+  if (kind === "hackernews" || kind === "lobsters") return dayView(kind === "hackernews" ? "hn" : "lo", today());
+  return view("discover", `Discover › ${d.name}`, m.uniq((await discoverItems(d)).map((i) => i.id)), { picked: [d.name] });
+}
+async function discover(s?: m.State) {  // X: the discover feeds in a box (the genre picker's), ENTER opens one
+  const ds = discovers(), [name] = (await m.pickGenres("Discover", "Read which? ENTER opens it", s?.stack.at(-1)?.picked ?? [], false, ds.map((d) => d.name), true)) ?? [];
+  const d = ds.find((x) => x.name === name);
+  if (d) return discoverView(d);
+}
+const NAMES = { hn: "Hacker News", lo: "Lobsters" };
+async function dayView(kind: "hn" | "lo", d: string) {  // h/l: the day before, after
+  return view(kind, `${NAMES[kind]} › ${m.longDate(d)}`, (await (kind === "hn" ? hn(d) : lobsters(d))).map((i) => i.id), { day: d, side: "days" });
+}
+// The dashboard: the wordmark in orange, and a menu of keys
+function dashboard() {
+  const n = subscriptions().length, saved = local().length, favs = favorites().length;
+  return m.dashboard(["▄▀█ █▀█ ▀█▀ █ █▀▀ █   █▀▀ █▀", "█▀█ █▀▄  █  █ █▄▄ █▄▄ ██▄ ▄█"].map((l) => `${bold}${accent(l)}${reset}`),
+    [["L", "Latest", `newest from ${n} feeds`], ["S", "Subscriptions", `${n} feeds, A to Z`], ["V", "Saved", `${saved.toLocaleString("en-US")} article${saved === 1 ? "" : "s"}`],
+      ["F", "Favorites", `${favs.toLocaleString("en-US")} article${favs === 1 ? "" : "s"}`],
+      ["X", "Discover", `${discovers().length} feeds`]]);
+}
+
+// ------------------------------------------------------------ read, download ---
+// Hacker News or Lobsters comments as Markdown (fetched each time): each one's author and date, replies quoted deeper
+async function comments(it: Item) {
+  const [kind, , sid] = it.id.split(":"), out: string[] = [];
+  const add = (who: string, when: string, html: string, depth: number) => {
+    const q = "> ".repeat(depth), body = turndown.turndown(html ?? "").replace(/\n{3,}/g, "\n\n").trim();
+    out.push(`${q}**${who}** · ${m.longDate(when.slice(0, 10))}`, q, ...body.split("\n").map((l) => q + l), "");
+  };
+  let n = 0;
+  if (kind === "hn") {
+    const walk = (c: any, depth: number) => { if (c.text) { add(c.author ?? "[deleted]", c.created_at ?? "", c.text, depth); n++; } for (const k of c.children ?? []) walk(k, depth + 1); };
+    for (const c of (await m.json(`https://hn.algolia.com/api/v1/items/${sid}`)).children ?? []) walk(c, 0);
+  } else if (it.thread) {  // Tildes: the post's own text, then each comment, nested by its depth
+    const html = await browse(it.thread), post = html.match(/<div class="topic-full-text"\s*>([\s\S]*?)<\/div>/)?.[1];
+    if (post) out.push(turndown.turndown(post).trim(), "", "---", "");
+    for (const c of html.split('<article id="comment-').slice(1)) {
+      const text = c.match(/<div class="comment-text"[^>]*>([\s\S]*?)<\/div>\s*<menu/)?.[1];
+      if (text) { add(m.plain(c.match(/class="link-user"[^>]*>([^<]*)/)?.[1] ?? "[deleted]"), c.match(/datetime="([^"]+)"/)?.[1] ?? "", text, +(c.match(/data-comment-depth="(\d+)"/)?.[1] ?? 0)); n++; }
+    }
+  } else for (const c of (await m.json(`https://lobste.rs/s/${sid}.json`)).comments ?? []) {
+    add(c.commenting_user?.username ?? c.commenting_user ?? "", c.created_at ?? "", c.comment ?? "", Math.max((c.depth ?? 0), 0)); n++;
+  }
+  const thread = it.thread ?? (kind === "hn" ? `https://news.ycombinator.com/item?id=${sid}` : `https://lobste.rs/s/${sid}`);
+  return page({ title: `${it.title} (comments)`, author: it.author, published: it.date, source: thread, article: it.url },
+    [`**${it.author}**`, `*${m.longDate(it.date)}*`, `*${n} comments* · [the article](${it.url})`], out.join("\n"));
+}
+const isDay = (v: m.View) => v.kind === "hn" || v.kind === "lo";
+// in bin/readmd: the saved file, else a copy kept in the cache; on Hacker News, Lobsters and Tildes (not `page`), the comments
+async function read(s: m.State, id: string, page?: boolean) {
+  const it = id.startsWith("l:") ? undefined : (await items([id]))[id];
+  page ??= !isDay(s.stack.at(-1)!) && !it?.thread;
+  const cached = (k: string) => join(m.cacheDir(), "read", `${k}-${hash(id)}.md`);
+  const path = !it ? join(ARTICLES_DIR, id.slice(2)) : page ? savedPath(it) ?? cached("a2") : cached("c2");
+  if (it && !(page && existsSync(path))) {  // (comments: fetched each time)
+    writeFileSync("/dev/tty", `\x1b[2J\x1b[H\n  Fetching ${page ? it.title : "the comments"}…`);
+    try {
+      mkdirSync(dirname(path), { recursive: true });
+      const a = page && (await article(it));  // (its pictures fetched into the cache too: readmd reads only files)
+      writeFileSync(path + ".part", a ? text({ ...a, md: await localImages(a.md, dirname(path)) }, it.blog ?? it.folder) : await comments(it));
+      renameSync(path + ".part", path);  // (whole or not at all: a half-written one would be read again as if complete)
+    } catch (e) { return void m.yesNo(page ? "Article" : "Comments", `Couldn't get ${page ? it.title : "them"}:\n${e instanceof Error ? e.message : e}`); }
+  }
+  if ((it || id.startsWith("l:")) && Bun.spawnSync([READ, path], { stdio: ["inherit", "inherit", "inherit"] }).exitCode === 3) m.quitAll();  // (Q in readmd)
+}
+// D: the marked articles (or the highlighted one), in a box; on Subscriptions, every article of the highlighted feed not saved yet
+async function download(s: m.State, id: string) {
+  const sub = s.stack.at(-1)!.kind === "subs" ? byHash().get(id.slice(2)) : undefined, rec = sub && (await feedRec(sub, false));
+  const its = rec ? rec.items.filter((i) => !savedPath(i)) : Object.values(await items(s.marks.length ? s.marks.map((x) => x[0]) : id ? [id] : []));
+  if (!its.length) return void (sub && m.yesNo("Download", `Every article of ${sub.title} loaded so far is saved already.`));
+  const preview = [`→ ${m.tilde(ARTICLES_DIR)}`, ...(rec?.next ? [`  (the ${rec.items.length} loaded so far: open the feed, or articles refresh, for older ones)`] : []), ...its.map((i) => `  ${safe(i.folder)}/[${i.date}] ${safe(i.title)} (…).md`), ""];
+  const done = await m.jobsBox("Download", preview, "download", `${its.length} article${its.length === 1 ? "" : "s"}`,
+    its.map((i) => ({ id: i.id, label: i.title, cwd: ARTICLES_DIR, cmd: [m.SELF, "__save", i.id] })));
+  s.marks = s.marks.filter((x) => !done.some((j) => j.id === x[0]));
+}
+async function save(id: string) {  // (a download job) one article into its folder
+  const it = (await items([id]))[id];
+  if (!it) m.die(`${id}: not in any list`);
+  if (savedPath(it)) return console.log("already downloaded");
+  console.log(m.tilde(await write(await article(it), it.folder, it.blog)));
+}
+
+// --------------------------------------------------------------------- keys ---
+const urlOf = async (id: string) => id.startsWith("l:")  // (a saved one: its header block's source)
+  ? JSON.parse(readFileSync(join(ARTICLES_DIR, id.slice(2)), "utf8").match(/^source: (.*)$/m)?.[1] ?? '""')
+  : id.startsWith("s:") ? byHash().get(id.slice(2))?.url ?? "" : (await items([id]))[id]?.url ?? "";
+const app: m.App = {
+  markable: isArticles,
+  readable: (v) => v.kind === "local",
+  entries: async (v, ids, s) => (onHome(v) ? [] : entries(v, ids, s)),
+  open: async (_v, id) => { const sub = byHash().get(id.slice(2)); if (sub) return feedView(sub); },
+  read,
+  page: (v) => (onHome(v) ? dashboard() : undefined),
+  side: async (v, dir) => {
+    if (v.kind === "local") return dir > 0 ? "read" : undefined;  // l reads
+    if ((v.kind !== "hn" && v.kind !== "lo") || shift(v.day, dir) > today()) return;
+    Object.assign(v, await dayView(v.kind, shift(v.day, dir)));
+    return true;
+  },
+  grow: async (v, tick, still) => { const sub = subscriptions().find((x) => x.url === v.url); if (sub) await growFeed(sub, tick, still); },
+  refresh: async (v) => { const sub = subscriptions().find((x) => x.url === v.url); if (sub) order(v, (await feedRec(sub, false)).items); },
+  keys: {
+    H: m.homeKey,
+    L: { label: "L latest", hint: onHome, run: latest },
+    S: { label: "S subscriptions", hint: onHome, run: async () => subsView() },
+    V: { label: "V saved", hint: onHome, run: async () => view("local", "Saved", local()) },
+    F: { label: "F favorites", hint: onHome, run: async () => favoritesView() },
+    f: { label: "f favorite", when: (v) => isArticles(v) || v.kind === "local", run: favorite },
+    X: { label: "X discover", hint: onHome, dialog: true, run: (s) => discover(s) },
+    D: { label: "D download", dialog: true, when: (v) => isArticles(v) || v.kind === "subs", run: download },  // (Subscriptions: the feed's all)
+    s: { label: "s sort", dialog: true, when: (v) => v.kind === "feed", run: sortFeed },
+    o: { label: "o article", dialog: true, when: (v) => isDay(v) || v.kind === "discover", run: (s, id) => read(s, id, true) },  // (ENTER: its comments)
+    y: { label: "y copy URL", when: (v) => !onHome(v), run: async (s, id) => { const u = await urlOf(id); s.notice = m.copy(u) ? `copied ${u}` : "no clipboard program"; } },
+  },
+};
+
+// ------------------------------------------------------------ add, subscribe ---
+async function confirm(action: string) {  // asked twice: y/N, then the word typed out
+  process.stderr.write(`Proceed with ${action}? [y/N] `);
+  if ((await m.readLine()).toLowerCase() !== "y") return false;
+  process.stderr.write(`FINAL WARNING: type '${action}' to continue: `);
+  return (await m.readLine()) === action;
+}
+const ask = async (q: string, was: string) => {  // (ENTER keeps what the page or feed says)
+  process.stderr.write(`  ${q} [${was}]: `);
+  return (await m.readLine()).replace(/[\x00-\x1f]|:::/g, "").trim() || was.replaceAll(":::", " ");
+};
+async function add(url: string) {  // articles add URL: into uncategorized/
+  console.error(`Fetching ${url}…`);
+  const a = await extract(url).catch((e) => m.die(e instanceof Error ? e.message : String(e)));
+  const full = { ...a, title: await ask("Title", a.title || host(url)), author: await ask("Author", a.author || "Unknown") };
+  if (full.author === "Unknown") full.author = "";  // (left blank, as before: "Unknown" is only shown)
+  console.log(`\n  ${full.title}\n  by ${full.author || "Unknown"} · ${m.longDate(full.date)} · ~${readingTime(a.md)}\n  → ${m.tilde(join(ARTICLES_DIR, "uncategorized"))}/[${full.date || "undated"}] ${safe(full.title)} (${readingTime(a.md)}).md\n`);
+  if (await confirm("add")) console.log(`saved ${m.tilde(await write(full, "uncategorized"))}`);
+}
+async function subscribe(url: string) {  // articles subscribe URL: the feed (or the one a page links to), checked
+  if (!/^https?:\/\//.test(url)) url = `https://${url}`;
+  const get = async (u: string) => { const r = await m.request(u).catch(() => undefined); return { url: r?.url || u, body: r?.ok ? await r.text() : "" }; };
+  let { url: at, body } = await get(url);
+  if (!body) m.die(`couldn't reach ${url}`);
+  if (!isFeed(body)) {  // a page: the feed it names (RSS, Atom, JSON Feed), else the usual addresses
+    const named = [...body.matchAll(/<link[^>]+type=["']application\/(?:rss|atom|feed)\+(?:xml|json)["'][^>]*>|<link[^>]+type=["']application\/json["'][^>]*>/gi)]
+      .map((x) => x[0].match(/href=["']([^"']+)["']/i)?.[1]).filter(Boolean).map((h) => new URL(m.decode(h!), at).href);
+    const tries = [...named, ...["/feed", "/rss", "/feed.xml", "/atom.xml", "/index.xml", "/rss.xml", "/feed.json"].map((p) => new URL(p, at).href)];
+    url = "";
+    for (const t of m.uniq(tries)) { const f = await get(t); if (isFeed(f.body)) { [url, body] = [t, f.body]; break; } }
+    if (!url) m.die(`${at}: not a feed, and none found (it names none; tried ${tries.length} addresses)`);
+  }
+  const title = /^\s*\{/.test(body) ? (() => { try { return JSON.parse(body).title ?? ""; } catch { return ""; } })() : m.plain(m.tag(body.split(/<item[\s>]|<entry[\s>]/)[0], "title"));
+  const sub = { name: "", title: title || host(url), url, line: -1 }, found = parseFeed(body, sub), n = found.length;
+  if (!n) m.die(`${url}: no articles in it (not an RSS or Atom feed?)`);
+  const head = body.split(/<item[\s>]|<entry[\s>]/)[0], json = /^\s*\{/.test(body) ? (() => { try { return JSON.parse(body); } catch { return {}; } })() : undefined;
+  const by = (json ? json.authors?.[0]?.name ?? json.author?.name : m.plain(m.tag(m.tag(head, "author"), "name") || m.tag(head, "itunes:author") || m.tag(head, "dc:creator")))
+    || found.find((i) => i.author)?.author || sub.title;  // (the feed's author, else its first article's)
+  if (subscriptions().some((s) => s.url === url)) m.die(`already subscribed: ${url}`);
+  process.stderr.write(`\n  ${n} articles in ${url}\n`);
+  sub.title = await ask("Blog title (the EPUB's)", sub.title);
+  sub.name = await ask("Author (also its folder)", by);
+  const line = `${sub.title}:::${sub.name}:::${url}:::${m.tag(body, "language").slice(0, 2).toLowerCase() || "en"}`;
+  console.log(`\n  ${sub.title} by ${sub.name}: ${n} articles${substack(url) ? " (Substack: older ones from its archive)" : ""}\n  adds to ${m.tilde(SUBSCRIPTIONS)}:\n  ${line}\n`);
+  if (await confirm("subscribe")) { m.writeSubs(SUBSCRIPTIONS, (l) => m.addLine(l, line), 0); console.log("subscribed"); }
+}
+
+// --------------------------------------------------------------------- main ---
+const USAGE = `articles — articles in your terminal: your feeds, Hacker News and Lobsters, read in readmd, saved as Markdown
+
+  articles                     the dashboard
+  articles latest              every feed's articles, newest first
+  articles subscriptions       your feeds, from ${m.tilde(SUBSCRIPTIONS)}
+  articles saved               the articles saved in ${m.tilde(ARTICLES_DIR)} (ENTER or l reads one)
+  articles favorites           the ones you've made favorites (f on any saved article; f again unmakes it)
+  articles discover [NAME]     a [discover] feed of ${m.tilde(SUBSCRIPTIONS)}: picked in a box, or named (a start will do: discover
+                               tildes (7); Hacker News and Lobsters: the day's top ${PER_DAY}, h/l days; Hacker News, Lobsters, Tildes:
+                               ENTER reads the comments, o the article
+  articles hn | lobsters       the same, straight to Hacker News or Lobsters
+  articles add URL             saves one article into uncategorized/ (asks its title and author: ENTER keeps the page's)
+  articles subscribe URL       adds a feed: RSS, Atom or JSON Feed (or the one a page names, or at its usual address), checked first
+  articles refresh             every feed back to its first post (paged feeds: rel="next", WordPress, Substack), later only what's new
+
+Anywhere: H dashboard · L latest · S subscriptions · V saved · F favorites · X discover · Q quit
+Lists (vim-like): j/k · gg/G · h/l pages (days on hn, lobsters) · / or i filter · ENTER reads (in readmd; one you
+haven't saved is fetched into the cache) · SPACE or TAB mark · D download (the marked or the highlighted one: you see the
+list and confirm twice; on Subscriptions, every unsaved article of the highlighted feed) · 1 your marks · f favorite (a saved one; again: no longer) · y copy the URL · ESC back. On Hacker News and Lobsters, ENTER reads the comments,
+o the article (D still downloads the article).
+
+Downloads: ${m.tilde(ARTICLES_DIR)}/Feed/[YYYY-MM-DD] Title (7m).md (Firefox's Reader View, then Markdown)
+Settings are at the top of ${m.tilde(m.SELF)}.`;
+
+if (!import.meta.main) {}  // (imported by a test: only the functions)
+else if (process.argv[2] === "__save") await save(process.argv[3]);  // (a download job)
+else {
+  const { cmd, command: c, arg } = await m.start(app, USAGE, ["", "latest", "subscriptions", "saved", "local", "favorites", "discover", "hn", "lobsters", "add", "subscribe", "refresh"],
+    ["fzf"], "feed:"), command = c === "local" ? "saved" : c;  // (its old name too)
+  m.checkSubs(SUBSCRIPTIONS, [m.need("blog title"), m.need("author"), m.urlCheck, m.langCheck], 3);
+  m.checkSubs(SUBSCRIPTIONS, [m.need("name"), siteCheck, () => ""], 2, "discover");
+  if (["add", "subscribe"].includes(command) && !arg) m.die(`${command}: give a URL`);
+  if (command === "add") await add(arg);
+  else if (command === "subscribe") await subscribe(arg);
+  else if (command === "refresh") {
+    for (const [i, sub] of subscriptions().entries()) {
+      const rec = await growFeed(sub, async () => {}, () => true);
+      console.error(`[${i + 1}/${subscriptions().length}] ${sub.title}: ${rec.items.length} articles`);
+    }
+  } else await m.launch(app, async () => (command === "latest" ? latest() : command === "subscriptions" ? subsView() : command === "saved" ? view("local", "Saved", local()) : command === "favorites" ? favoritesView()
+    : command === "discover" ? (arg ? discoverView(discovers().find((d) => d.name.toLowerCase().startsWith(arg.toLowerCase().trim())) ?? m.die(`no discover feed named ${arg}`))
+      : (await discover()) ?? home()) : command === "hn" ? dayView("hn", today()) : command === "lobsters" ? dayView("lo", today()) : home()), !cmd);
+}

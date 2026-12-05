@@ -1,0 +1,481 @@
+#!/usr/bin/env bash
+# pomodoro — countdown timer for the terminal, vicinae and mangobar.
+#
+# One timer at a time, run in the background, so it keeps going after the
+# terminal or menu that started it closes. Nothing depends on the init
+# system (no systemd-run, cron or at): the countdown is a detached process
+# started with setsid, and its state is one file under $XDG_RUNTIME_DIR.
+set -uo pipefail
+
+# ------------------------------------------------------------------ config ---
+# name|seconds|label — shown in the -d menu and usable as a command
+PRESETS=(
+    "pomo|1500|Pomodoro"
+    "pomo50|3000|Pomodoro 50"
+    "break|300|Short break"
+    "longbreak|900|Long break"
+    "tea|300|Tea"
+)
+BAR_SIGNAL=9 # mangobar module "custom/pomodoro" listens on SIGRTMIN+9
+# Bell played when a timer ends. Any format mpv plays (mp3, ogg, wav…);
+# falls back to the freedesktop chime if the file is missing.
+BELL="$HOME/.config/userscripts/share/sounds/pomodoro-bell.mp3"
+BELL_FALLBACK=/usr/share/sounds/freedesktop/stereo/complete.oga
+PAUSE_MEDIA=1 # 1 = pause playing media (playerctl) during the bell, then resume
+
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/pomodoro-$UID}/pomodoro"
+STATE="$STATE_DIR/state"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+ICON_RUN=$'\357\211\222'       # nerd-font hourglass
+ICON_PAUSE=$'\363\260\217\245' # nerd-font pause
+
+usage() {
+    cat <<EOF
+pomodoro — countdown timer
+
+Usage: pomodoro [OPTIONS] [COMMAND | DURATION | PRESET]
+
+  DURATION     whole number = minutes; or combine units: 90s, 25m, 1h30m
+  PRESET       $(preset_names)
+
+Commands:
+  status       show the current timer (default)
+  pause        pause the running timer
+  resume       resume a paused timer
+  stop         cancel the timer
+  watch        live countdown in this terminal (Ctrl-C leaves it running)
+  bell         play the timer bell now (to test sound / media pausing)
+
+Options:
+  -d           open the vicinae menu (start / stop)
+  -w           with a DURATION/PRESET: start, then watch it
+  -h           show this help
+
+Examples:
+  pomodoro 25          pomodoro pomo -w        pomodoro 1h30m
+EOF
+}
+
+# ---------------------------------------------------------------- helpers ---
+now() { date +%s; }
+bar() { pkill -RTMIN+"$BAR_SIGNAL" -x mangobar 2>/dev/null || true; }
+die() {
+    echo "pomodoro: $*" >&2
+    exit 1
+}
+
+preset_names() {
+    local p out=()
+    for p in "${PRESETS[@]}"; do out+=("${p%%|*}"); done
+    local IFS=' '
+    echo "${out[*]}"
+}
+
+# preset_lookup NAME → sets P_SECS, P_LABEL
+preset_lookup() {
+    local p name rest
+    for p in "${PRESETS[@]}"; do
+        name=${p%%|*}
+        rest=${p#*|}
+        if [[ "$name" == "$1" ]]; then
+            P_SECS=${rest%%|*}
+            P_LABEL=${rest#*|}
+            return 0
+        fi
+    done
+    return 1
+}
+
+# parse_duration SPEC → prints seconds; bare number = minutes
+parse_duration() {
+    local spec total=0 n
+    spec=$(tr 'A-Z' 'a-z' <<<"$1" | tr -d ' ')
+    [[ "$spec" =~ ^([0-9]+[hms]?)+$ ]] || return 1
+    for n in $(grep -o '[0-9]\+[hms]\?' <<<"$spec"); do
+        case $n in
+        *h) total=$((total + 10#${n%h} * 3600)) ;;
+        *m) total=$((total + 10#${n%m} * 60)) ;;
+        *s) total=$((total + 10#${n%s})) ;;
+        *) total=$((total + 10#$n * 60)) ;;
+        esac
+    done
+    [[ "$total" -gt 0 ]] || return 1
+    echo "$total"
+}
+
+# human: 1500 → 25m, 5400 → 1h 30m, 45 → 45s
+human() {
+    local s=$1 h m
+    ((s < 60)) && {
+        printf '%ds' "$s"
+        return
+    }
+    s=$(((s + 59) / 60 * 60)) # round up: 4m59s left reads "5m"
+    h=$((s / 3600)) m=$(((s % 3600) / 60))
+    if ((h && m)); then
+        printf '%dh %dm' "$h" "$m"
+    elif ((h)); then
+        printf '%dh' "$h"
+    else
+        printf '%dm' "$m"
+    fi
+}
+
+# clock: 1500 → 25:00, 5400 → 1:30:00
+clock() {
+    local s=$1
+    if ((s >= 3600)); then
+        printf '%d:%02d:%02d' $((s / 3600)) $(((s % 3600) / 60)) $((s % 60))
+    else
+        printf '%02d:%02d' $((s / 60)) $((s % 60))
+    fi
+}
+
+# ------------------------------------------------------------------ state ---
+# state file: STATUS \t END \t REMAINING \t LABEL \t TOKEN \t PID
+#   running: END is the finish epoch     paused: REMAINING is seconds left
+read_state() {
+    ST='' END=0 REM=0 LABEL='' TOKEN='' PID=''
+    [[ -r "$STATE" ]] || return 1
+    IFS=$'\t' read -r ST END REM LABEL TOKEN PID <"$STATE" || true
+    [[ -n "$ST" ]] || return 1
+    # a running timer past its end is finished. Only the waiter deletes the
+    # file (after notifying), so readers just treat it as "no timer".
+    [[ "$ST" == running ]] && ((END <= $(now))) && return 1
+    return 0
+}
+
+write_state() {
+    mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+}
+
+remaining() { # of the timer in read_state's variables
+    if [[ "$ST" == paused ]]; then echo "$REM"; else echo $((END - $(now))); fi
+}
+
+# Only ever kills this timer's own waiter: the PID must still be running
+# "pomodoro __wait <token>" with this timer's token, so a recycled PID (e.g.
+# now belonging to mpv) is never touched.
+kill_waiter() {
+    [[ -n "${PID:-}" && -n "${TOKEN:-}" ]] || return 0
+    tr '\0' ' ' <"/proc/$PID/cmdline" 2>/dev/null | grep -q -- " __wait $TOKEN" &&
+        kill "$PID" 2>/dev/null
+    return 0
+}
+
+# --------------------------------------------------------------- the wait ---
+# Runs detached. Sleeps in chunks of ≤30s and re-checks the wall clock, so it
+# fires on time after a suspend. Exits quietly if its timer was stopped,
+# paused or replaced (the state file no longer carries its token).
+waiter() {
+    local token=$1 rem
+    while :; do
+        read_state
+        [[ "$ST" == running && "$TOKEN" == "$token" ]] || exit 0
+        rem=$((END - $(now)))
+        ((rem <= 0)) && break
+        sleep $((rem > 30 ? 30 : rem))
+    done
+    rm -f "$STATE"
+    bar
+    notify-send -a pomodoro -u critical -t 5000 "⏰ $LABEL done" "$(date +%H:%M)"
+    ring_bell
+    exit 0
+}
+
+# play_sound FILE — blocks until the sound has finished
+play_sound() {
+    if command -v mpv >/dev/null; then
+        # no config/scripts: keeps mpv-mpris from registering the bell as a player
+        mpv --no-config --load-scripts=no --no-video --really-quiet "$1" </dev/null
+    elif command -v pw-play >/dev/null; then
+        pw-play "$1"
+    elif command -v paplay >/dev/null; then
+        paplay "$1"
+    elif command -v ffplay >/dev/null; then
+        ffplay -nodisp -autoexit -loglevel quiet "$1" </dev/null
+    fi 2>/dev/null
+}
+
+# pctl NAME ARGS… — playerctl on exactly the player NAME. Plain "-p mpv" also
+# matches "mpv.instance123", so every other "NAME.*" player is ignored explicitly.
+pctl() {
+    local name=$1 o others=()
+    shift
+    for o in "${PLAYERS[@]}"; do [[ "$o" == "$name".* ]] && others+=("$o"); done
+    if ((${#others[@]})); then
+        playerctl -p "$name" -i "$(IFS=,; echo "${others[*]}")" "$@"
+    else
+        playerctl -p "$name" "$@"
+    fi 2>/dev/null
+}
+
+# ring_bell — pause whatever is playing, play the bell, resume only what we
+# paused. Players are only ever paused/played over MPRIS, never signalled or
+# killed; the bell's own mpv never registers on MPRIS (see play_sound).
+ring_bell() {
+    local sound=$BELL p paused=()
+    [[ -r "$sound" ]] || sound=$BELL_FALLBACK
+    [[ -r "$sound" ]] || return 0
+
+    PLAYERS=()
+    if ((PAUSE_MEDIA)) && command -v playerctl >/dev/null; then
+        mapfile -t PLAYERS < <(playerctl -l 2>/dev/null | grep .)
+        for p in "${PLAYERS[@]}"; do
+            [[ "$(pctl "$p" status)" == Playing ]] && pctl "$p" pause && paused+=("$p")
+        done
+    fi
+
+    play_sound "$sound"
+
+    for p in "${paused[@]}"; do
+        pctl "$p" play
+    done
+}
+
+spawn_waiter() { # $1 = token → sets NEWPID
+    setsid "$SELF" __wait "$1" </dev/null >/dev/null 2>&1 &
+    NEWPID=$!
+}
+
+# --------------------------------------------------------------- commands ---
+cmd_start() { # secs label
+    local secs=$1 label=$2 end token
+    end=$(($(now) + secs))
+    token="$(now)$RANDOM"
+    write_state running "$end" 0 "$label" "$token" ""
+    spawn_waiter "$token"
+    write_state running "$end" 0 "$label" "$token" "$NEWPID"
+    bar
+    echo "⏳ $label — $(human "$secs"), ends $(date -d "@$end" +%H:%M)"
+}
+
+cmd_pause() {
+    read_state || {
+        echo "No timer."
+        return 1
+    }
+    [[ "$ST" == paused ]] && {
+        echo "Already paused — $LABEL, $(human "$REM") left."
+        return 0
+    }
+    local rem
+    rem=$(remaining)
+    kill_waiter
+    write_state paused 0 "$rem" "$LABEL" "" ""
+    bar
+    echo "⏸  $LABEL paused — $(human "$rem") left"
+}
+
+cmd_resume() {
+    read_state || {
+        echo "No timer."
+        return 1
+    }
+    [[ "$ST" == paused ]] || {
+        echo "$LABEL is already running."
+        return 0
+    }
+    cmd_start "$REM" "$LABEL" >/dev/null
+    echo "▶ $LABEL — $(human "$REM") left, ends $(date -d "@$(($(now) + REM))" +%H:%M)"
+}
+
+cmd_stop() {
+    read_state || {
+        echo "No timer."
+        return 1
+    }
+    kill_waiter
+    rm -f "$STATE"
+    bar
+    echo "✖  $LABEL stopped"
+}
+
+cmd_status() {
+    read_state || {
+        echo "No timer."
+        return 1
+    }
+    local rem
+    rem=$(remaining)
+    if [[ "$ST" == paused ]]; then
+        echo "⏸  $LABEL — $(human "$rem") left (paused)"
+    else
+        echo "⏳ $LABEL — $(human "$rem") left, ends $(date -d "@$END" +%H:%M)"
+    fi
+}
+
+# one line for mangobar; prints nothing when there's no timer
+cmd_bar() {
+    read_state || exit 0
+    local rem icon=$ICON_RUN
+    rem=$(remaining)
+    ((rem > 0)) || exit 0
+    [[ "$ST" == paused ]] && icon=$ICON_PAUSE
+    printf ' %s %s\n' "$(clock "$rem")" "$icon"
+}
+
+cmd_watch() {
+    read_state || {
+        echo "No timer."
+        return 1
+    }
+    local last=$LABEL
+    trap 'printf "\n"; exit 0' INT
+    while read_state; do
+        last=$LABEL
+        printf '\r\033[K%s  %s%s' "$LABEL" "$(clock "$(remaining)")" \
+            "$([[ "$ST" == paused ]] && echo '  (paused)')"
+        sleep 1
+    done
+    printf '\r\033[K%s done\n' "$last"
+}
+
+# start_spec SPEC → resolve a preset name or duration and start it
+start_spec() {
+    local secs label
+    if preset_lookup "$1"; then
+        secs=$P_SECS label=$P_LABEL
+    elif secs=$(parse_duration "$1"); then
+        label="Timer"
+    else
+        die "not a duration or preset: '$1' (try: 25, 1h30m, $(preset_names))"
+    fi
+    if read_state; then
+        echo "Already running: $(cmd_status)" >&2
+        die "run 'pomodoro stop' first"
+    fi
+    cmd_start "$secs" "$label"
+}
+
+# ------------------------------------------------------------ vicinae menu ---
+# Screens for lib/vmenu.sh: Esc goes back one screen.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+pick() { vm_pick -n "Pomodoro" -p "$1" -s "$2"; } # placeholder, section title
+
+say() { notify-send -a pomodoro -u low "Pomodoro" "$1"; }
+
+screen_main() {
+    local entries=(Start Stop) title="No timer" choice
+    if read_state; then
+        title=$(cmd_status)
+        [[ "$ST" == paused ]] && entries+=(Resume) || entries+=(Pause)
+    fi
+    choice=$(printf '%s\n' "${entries[@]}" | pick "Pomodoro" "$title") || return "$VM_BACK"
+    case "$choice" in
+    Start) vm_go screen_start ;;
+    Stop) say "$(cmd_stop)" ;;
+    Pause) say "$(cmd_pause)" ;;
+    Resume) say "$(cmd_resume)" ;;
+    esac
+}
+
+screen_start() { # presets, Custom…, or a typed number of minutes
+    local entries=() p name rest secs choice
+    for p in "${PRESETS[@]}"; do
+        rest=${p#*|}
+        entries+=("${rest#*|} — $(human "${rest%%|*}")")
+    done
+    entries+=("Custom…")
+    choice=$(printf '%s\n' "${entries[@]}" | pick "Pick a preset, or type minutes" "Start") ||
+        return "$VM_BACK"
+    if [[ "$choice" == "Custom…" ]]; then
+        vm_go screen_custom
+        return
+    fi
+
+    for p in "${PRESETS[@]}"; do # a preset row?
+        name=${p%%|*} rest=${p#*|}
+        [[ "$choice" == "${rest#*|} — "* ]] && {
+            begin "$name"
+            return
+        }
+    done
+    minutes "$choice" || return "$VM_STAY"
+    begin "$((10#$choice))"
+}
+
+screen_custom() {
+    local choice
+    choice=$(printf '' | pick "Minutes (whole number)" "Custom timer") || return "$VM_BACK"
+    minutes "$choice" || return "$VM_STAY"
+    begin "$((10#$choice))"
+}
+
+minutes() { # validate typed minutes; complain if not a whole number
+    [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 > 0)) && return 0
+    say "“$1” isn't a whole number of minutes"
+    return 1
+}
+
+begin() { # SPEC — start it, or ask first if a timer is already running
+    if read_state; then
+        vm_go screen_replace "$1"
+        return
+    fi
+    say "$(start_spec "$1")"
+}
+
+screen_replace() { # SPEC
+    read_state || {
+        say "$(start_spec "$1")"
+        return
+    }
+    [[ "$(printf 'No\nYes\n' | pick "Replace $LABEL ($(human "$(remaining)") left)?" "Timer running")" == Yes ]] ||
+        return "$VM_BACK"
+    kill_waiter
+    rm -f "$STATE"
+    say "$(start_spec "$1")"
+}
+
+menu_main() {
+    command -v vicinae >/dev/null || die "vicinae not found"
+    vm_nav screen_main
+    return 0
+}
+
+# ------------------------------------------------------------------- main ---
+[[ "${1:-}" == __wait ]] && waiter "$2"
+
+# flags may come before or after the command: "pomodoro -w 25" = "pomodoro 25 -w"
+use_menu=0 do_watch=0 args=()
+for a in "$@"; do
+    case $a in
+    -d) use_menu=1 ;;
+    -w) do_watch=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -dw | -wd) use_menu=1 do_watch=1 ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+if ((use_menu)); then
+    menu_main
+    exit 0
+fi
+
+case "${1:-status}" in
+status) cmd_status ;;
+pause | p) cmd_pause ;;
+resume | r) cmd_resume ;;
+stop | end | cancel | x) cmd_stop ;;
+watch) cmd_watch ;;
+bell) ring_bell ;;
+bar) cmd_bar ;; # used by mangobar
+help) usage ;;
+*)
+    start_spec "$1" || exit 1
+    ((do_watch)) && cmd_watch
+    ;;
+esac

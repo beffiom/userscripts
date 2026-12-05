@@ -1,0 +1,701 @@
+#!/usr/bin/env bash
+# playlist — make, edit and generate m3u8 playlists of $MUSIC_DIR, and copy
+# them to a Nintendo Switch. Every change is shown first, line by line, and
+# only written after two confirmations (like `dotfiles`).
+#
+# Playlists live in $PLAYLIST_DIR and list tracks as ../Music/ARTIST/…,
+# relative to the playlist folder (so they also work on a copied drive).
+set -uo pipefail
+
+# The music folder and library database are beets' directory: and library:
+# settings (the same ones `music` uses), asked from beets itself. Without
+# beets: $MUSIC_DIR / $BEETS_DB, then the defaults below.
+beets_paths() {
+    local beet py
+    beet=$(command -v beet || echo "$HOME/.local/bin/beet")
+    [[ -x "$beet" ]] || return 1
+    py=$(head -1 -- "$beet" | sed -n 's/^#!\([^ ]*\).*/\1/p')
+    [[ -x "$py" ]] || return 1
+    "$py" -E -c "from beets import config; config.read(); print(config['directory'].as_filename()); \
+print(config['library'].as_filename()); print(config.user_config_path())" 2>/dev/null
+}
+BEETS_CONFIG=''
+if mapfile -t _bp < <(beets_paths) && ((${#_bp[@]} == 3)); then
+    MUSIC_DIR=${_bp[0]} BEETS_DB=${_bp[1]} BEETS_CONFIG=${_bp[2]}
+fi
+unset _bp
+MUSIC_DIR="${MUSIC_DIR:-$HOME/Media/Audio/Music}"
+PLAYLIST_DIR="${PLAYLIST_DIR:-$HOME/Media/Audio/Playlists}"
+BEETS_DB="${BEETS_DB:-$HOME/.config/beets/musiclibrary.db}"
+# where_from — " (beets' directory: setting, in CONFIG)" when it came from beets
+where_from() { [[ -n "$BEETS_CONFIG" ]] && printf " (beets' directory: setting, in %s)" "$(tilde "$BEETS_CONFIG")"; }
+PLAYCOUNTS="${PLAYCOUNTS:-$HOME/.config/mpv/playcounts.tsv}"
+TOP_COUNT=50 # tracks in smart-top.m3u8
+
+AUDIO_FIND=(-type f '(' -iname '*.mp3' -o -iname '*.flac' -o -iname '*.m4a' -o -iname '*.opus' -o -iname '*.ogg' ')' ! -name '._*')
+SELF=$(realpath -- "${BASH_SOURCE[0]}")
+
+usage() {
+    cat <<EOF
+playlist — make, edit and generate m3u8 playlists
+
+Usage: playlist COMMAND [ARGS]
+
+Commands:
+  new [NAME]               pick tracks for a new playlist
+  edit [NAME]              add or remove tracks (picks the playlist if no NAME)
+                           (adding a track that's already there flags it at review;
+                           you choose to save with or without the duplicates)
+  smart [--unplayed]       rebuild smart-top and smart-genre-* playlists from
+                           mpv play counts and beets genres; --unplayed also
+                           builds smart-unplayed
+  switch [PLAYLIST] DEST   copy a playlist's tracks to DEST/NAME as MP3s with
+                           Switch-safe file names (picks the playlist if omitted)
+
+  check [NAME]             find entries whose track no longer exists (all your
+                           playlists, or just NAME) and offer to remove them
+
+Every command shows what will change and asks twice before writing:
+first y/N, then you type the command's name.
+
+Track picker keys: TAB mark · ^A all · ^G filter by genre · ^R reset · ENTER done
+
+Music:     $MUSIC_DIR$(where_from)
+Playlists: $PLAYLIST_DIR
+EOF
+}
+
+die() {
+    printf 'playlist: %s\n' "$*" >&2
+    exit 1
+}
+
+TMP=$(mktemp -d) || die "can't create a temp folder"
+trap 'rm -rf -- "$TMP"' EXIT
+
+if [[ -t 1 ]]; then
+    RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' CYN=$'\e[36m' BLD=$'\e[1m' RST=$'\e[0m'
+else
+    RED='' GRN='' YEL='' CYN='' BLD='' RST=''
+fi
+
+# --------------------------------------------------- confirmation (dotfiles) ---
+# ask PROMPT — reads one answer into REPLY; fails on EOF or without a terminal
+ask() {
+    REPLY=''
+    printf '%s' "$1" >&2
+    if [[ ! -t 0 && "${PLAYLIST_IN_TEST:-}" != 1 ]]; then
+        printf '\nNo interactive terminal; treating the answer as "no".\n' >&2
+        return 1
+    fi
+    IFS= read -r REPLY || {
+        printf '\n' >&2
+        return 1
+    }
+}
+
+declined() {
+    echo "Aborted. No changes were made."
+    exit 0
+}
+
+# confirm ACTION SUMMARY — y/N, then the action's name typed out
+confirm() {
+    ask "Review the preview above. Proceed with $1 ($2)? [y/N]: " || declined
+    [[ $REPLY == [yY] ]] || declined
+    ask "FINAL WARNING: Type '$1' to write the changes: " || declined
+    [[ $REPLY == "$1" ]] || declined
+}
+
+# ------------------------------------------------------------------ paths ---
+tilde() { printf '%s' "${1/#"$HOME"/\~}"; }
+
+# playlist_file NAME|PATH — resolve to an existing playlist file
+playlist_file() {
+    local n=$1
+    [[ -f "$n" ]] && {
+        printf '%s' "$n"
+        return 0
+    }
+    n=${n%.m3u8}
+    [[ -f "$PLAYLIST_DIR/$n.m3u8" ]] && {
+        printf '%s' "$PLAYLIST_DIR/$n.m3u8"
+        return 0
+    }
+    return 1
+}
+
+choose_playlist() {
+    find "$PLAYLIST_DIR" -maxdepth 1 -type f -iname '*.m3u8' -printf '%f\n' | sed 's/\.m3u8$//' | sort |
+        fzf --height=40% --reverse --prompt='Playlist > ' --pointer='▶'
+}
+
+track_count() { grep -cvE '^[[:space:]]*(#|$)' "$1" 2>/dev/null; }
+
+# ----------------------------------------------------------- track picker ---
+# Rows are tracks as they're written in a playlist: ../Music/ARTIST/…
+list_all() {
+    find -L "$MUSIC_DIR" "${AUDIO_FIND[@]}" | sort |
+        awk -v dir="$MUSIC_DIR/" '{ rel = $0; if (index(rel, dir) == 1) rel = substr(rel, length(dir) + 1); print "../Music/" rel }'
+}
+
+list_genre() { # GENRE
+    grep -vE '^[[:space:]]*(#|$)' "$PLAYLIST_DIR/smart-genre-$1.m3u8" 2>/dev/null
+}
+
+# pretty ENTRY… (or stdin) — "Artist - Album - Track", or "Collections - File"
+pretty() {
+    { if (($#)); then printf '%s\n' "$@"; else cat; fi; } | awk '
+        NF {
+            sub(/^[0-9]+\t/, "")            # remove picker: "LINE<TAB>entry"
+            sub(/^\.\.\/[Mm]usic\//, "")
+            n = split($0, p, "/"); f = p[n]; sub(/\.[^.]+$/, "", f)
+            if (p[1] == "Collections") { print "Collections - " f; next }
+            if (n >= 3) {
+                album = p[n - 1]; sub(/^\[[0-9]+\] /, "", album)
+                sub(/^([0-9]+-)?[0-9]+ /, "", f)
+                print p[1] " - " album " - " f
+            } else if (n == 2) print p[1] " - " f
+            else print f
+        }'
+}
+
+# fzf preview: the tracks marked so far (KIND = add|remove)
+# __marked KIND SAVED_FILE SELECTED_FILE — SELECTED_FILE is fzf's {+f}, which
+# holds the current row when nothing is marked (FZF_SELECT_COUNT=0)
+show_marked() {
+    local kind=$1 saved=$2 sel=$3 list
+    list=$({
+        [[ -f "$saved" ]] && cat -- "$saved"
+        ((${FZF_SELECT_COUNT:-0} > 0)) && cat -- "$sel"
+    } | sed -E 's/^[0-9]+\t//' | awk 'NF && !seen[$0]++')
+    if [[ -z "$list" ]]; then
+        printf 'Nothing marked to %s yet.\n\nTAB marks a track.\n' "$kind"
+        return
+    fi
+    printf 'Marked to %s (%d)\n\n' "$kind" "$(grep -c . <<<"$list")"
+    pretty <<<"$list"
+}
+
+# pick_tracks PROMPT — prints the chosen tracks (../Music/… lines), in order.
+# Marks survive genre filtering (^G) and reset (^R).
+pick_tracks() {
+    local prompt=$1 genre="$TMP/genre" saved="$TMP/saved" s g sv
+    : >"$genre"
+    : >"$saved"
+    s=$(printf %q "$SELF") g=$(printf %q "$genre") sv=$(printf %q "$saved")
+    local keep="[ \"\$FZF_SELECT_COUNT\" -gt 0 ] && cat {+f} >> $sv"
+    list_all | SHELL=/bin/bash fzf --reverse --multi --no-sort \
+        --prompt="$prompt > " \
+        --header='TAB mark · ^A all · ^G filter genre · ^R reset · ENTER confirm' \
+        --preview="$s __marked add $sv {+f}" --preview-window='right:45%:wrap' \
+        --bind 'tab:toggle+down+refresh-preview,shift-tab:toggle+up+refresh-preview' \
+        --bind 'ctrl-a:select-all+refresh-preview' \
+        --bind "ctrl-g:execute-silent($keep)+execute($s __choose-genre $g)+reload($s __list $g)+transform-prompt($s __prompt $g $(printf %q "$prompt"))+refresh-preview" \
+        --bind "ctrl-r:execute-silent($keep; : > $g)+reload($s __list $g)+change-prompt($prompt > )+refresh-preview" \
+        --marker='✔' --pointer='▶' >>"$saved"
+    awk 'NF && !seen[$0]++' "$saved"
+}
+
+# ------------------------------------------------------- change report ---
+# report_diff OLD NEW — [ADD]/[REMOVE] per changed line; sets N_ADD, N_DEL
+report_diff() {
+    local line e
+    local -A dup_left=() plus_left=()
+    N_ADD=0 N_DEL=0 N_DUP=0
+    # extra copies (see dup_extras) are the last [ADD]s of their track
+    if [[ -n "${3:-}" && -s "$3" ]]; then
+        while IFS=$'\t' read -r n e; do dup_left[$e]=$n; done <"$3"
+        while IFS= read -r e; do plus_left[$e]=$((${plus_left[$e]:-0} + 1)); done < <(
+            diff --old-line-format='' --new-line-format='%L' --unchanged-line-format='' -- "$1" "$2")
+    fi
+    while IFS= read -r line; do
+        case $line in
+        '+'*)
+            e=${line:1}
+            if [[ -n "${dup_left[$e]:-}" ]] && ((${plus_left[$e]} <= ${dup_left[$e]})); then
+                printf '  %s%s%-11s%s %s%s%s\n' "$BLD" "$YEL" '[DUPLICATE]' "$RST" "$YEL" "$e" "$RST"
+                N_DUP=$((N_DUP + 1))
+            else
+                printf '  %s%-9s%s %s\n' "$GRN" '[ADD]' "$RST" "$e"
+            fi
+            [[ -n "${plus_left[$e]:-}" ]] && plus_left[$e]=$((${plus_left[$e]} - 1))
+            N_ADD=$((N_ADD + 1))
+            ;;
+        '-'*)
+            printf '  %s%-9s%s %s\n' "$RED" '[REMOVE]' "$RST" "${line:1}"
+            N_DEL=$((N_DEL + 1))
+            ;;
+        esac
+    done < <(diff --old-line-format='-%L' --new-line-format='+%L' --unchanged-line-format='' -- "$1" "$2")
+}
+
+# write_file SRC DEST — replace DEST with SRC's content, as a normal 644 file
+write_file() {
+    local t
+    t=$(mktemp --tmpdir="$(dirname -- "$2")" ".playlist-XXXXXX") || return 1
+    cat -- "$1" >"$t" && chmod 644 "$t" && mv -f -- "$t" "$2" || {
+        rm -f -- "$t"
+        return 1
+    }
+}
+
+# dup_extras OLD WORK — "COUNT<TAB>ENTRY" for tracks WORK has more copies of
+# than OLD (at least one copy is always fine): the duplicates this edit adds
+dup_extras() {
+    awk 'NR == FNR { if ($0 !~ /^[[:space:]]*(#|$)/) old[$0]++; next }
+         $0 !~ /^[[:space:]]*(#|$)/ { n[$0]++ }
+         END { for (e in n) { keep = (old[e] > 1 ? old[e] : 1); if (n[e] > keep) printf "%d\t%s\n", n[e] - keep, e } }' "$1" "$2"
+}
+
+# drop_extras EXTRAS WORK — WORK without those extra copies (the last ones go)
+drop_extras() {
+    tac -- "$2" | awk -F '\t' 'NR == FNR { left[$2] = $1; next }
+        ($0 in left) && left[$0] > 0 { left[$0]--; next } { print }' "$1" - | tac
+}
+
+# apply_edit ACTION FILE WORK — preview FILE → WORK, confirm, write
+apply_edit() {
+    local action=$1 file=$2 work=$3 old="$TMP/old" extras="$TMP/extras" nodup="$TMP/nodup" before after
+    if [[ -f "$file" ]]; then cp -- "$file" "$old"; else : >"$old"; fi
+    [[ -s "$old" && -n "$(tail -c1 -- "$old")" ]] && echo >>"$old"   # compare whole lines
+    dup_extras "$old" "$work" >"$extras"
+    before=$(track_count "$old") after=$(track_count "$work")
+    echo
+    if [[ -f "$file" ]]; then
+        printf '%s%s%s\n' "$BLD" "$(basename -- "$file")" "$RST"
+    else
+        printf '%s%s%-9s%s %s%s\n' "$BLD" "$CYN" '[NEW]' "$RST$BLD" "$(basename -- "$file")" "$RST"
+    fi
+    report_diff "$old" "$work" "$extras"
+    if ((N_ADD + N_DEL == 0)); then
+        echo "  (no changes)"
+        echo "Nothing to write."
+        exit 0
+    fi
+    if ((N_DUP == 0)); then
+        printf '\nSummary: %d added, %d removed (%d → %d tracks).\n\n' "$N_ADD" "$N_DEL" "$before" "$after"
+        confirm "$action" "$N_ADD added, $N_DEL removed in $(basename -- "$file")"
+    else
+        local n_clean=$((N_ADD - N_DUP)) after_clean=$((after - N_DUP))
+        printf '\nSummary: %d added, %d removed (%d → %d tracks).\n' "$N_ADD" "$N_DEL" "$before" "$after"
+        printf '%s%s%d of the added tracks %s already in the playlist (highlighted above).%s\n\n' \
+            "$BLD" "$YEL" "$N_DUP" "$( ((N_DUP == 1)) && echo is || echo are)" "$RST"
+        printf '  1) Save without the duplicates  (%d added, %d removed: %d → %d tracks)\n' "$n_clean" "$N_DEL" "$before" "$after_clean"
+        printf '  2) Save with the duplicates     (%d added, %d removed: %d → %d tracks)\n' "$N_ADD" "$N_DEL" "$before" "$after"
+        printf '  3) Cancel: save nothing\n\n'
+        ask "Choose [1/2/3]: " || declined
+        case $REPLY in
+        1)
+            drop_extras "$extras" "$work" >"$nodup" && cp -- "$nodup" "$work"
+            if ((n_clean + N_DEL == 0)); then
+                echo "Without the duplicates there's nothing to change. Nothing was written."
+                exit 0
+            fi
+            after=$after_clean
+            ;;
+        2) ;;
+        *) declined ;;
+        esac
+        ask "FINAL WARNING: Type '$action' to write the changes: " || declined
+        [[ $REPLY == "$action" ]] || declined
+    fi
+    mkdir -p -- "$(dirname -- "$file")" && write_file "$work" "$file" || die "couldn't write $file"
+    echo "✓ Wrote $(tilde "$file") ($after tracks)"
+}
+
+# append_tracks WORK ENTRY… — add ../Music/… lines (duplicates are kept here
+# and flagged at review time, where you choose whether to save them)
+append_tracks() {
+    local work=$1
+    shift
+    [[ -s "$work" && -n "$(tail -c1 -- "$work")" ]] && echo >>"$work"   # file ended without a newline
+    printf '%s\n' "$@" >>"$work"
+}
+
+# ---------------------------------------------------------------- new/edit ---
+cmd_new() {
+    local name="$*" file work="$TMP/work" tracks=()
+    [[ -n "$name" ]] || read -r -p "Playlist name: " name
+    name=${name%.m3u8}
+    [[ -n "$name" ]] || exit 0
+    [[ "$name" != */* ]] || die "a name can't contain '/'"
+    file="$PLAYLIST_DIR/$name.m3u8"
+    [[ ! -e "$file" ]] || die "$name.m3u8 already exists; use: playlist edit $name"
+    mapfile -t tracks < <(pick_tracks "New: $name")
+    ((${#tracks[@]})) || {
+        echo "Nothing selected."
+        exit 0
+    }
+    : >"$work"
+    append_tracks "$work" "${tracks[@]}"
+    apply_edit new "$file" "$work"
+}
+
+cmd_edit() {
+    local name="$*" file work="$TMP/work" total choice add=() drop=() expr
+    [[ -n "$name" ]] || name=$(choose_playlist) || exit 0
+    [[ -n "$name" ]] || exit 0
+    file=$(playlist_file "$name") || die "no playlist '$name' in $(tilde "$PLAYLIST_DIR")"
+    name=$(basename -- "$file" .m3u8)
+    cp -- "$file" "$work"
+
+    while true; do
+        total=$(track_count "$work")
+        choice=$(printf '%s\n' "+ Add tracks" "- Remove tracks ($total)" "Done: review and save" "Cancel: discard changes" |
+            fzf --height=25% --reverse --prompt="$name ($total tracks) > " --pointer='▶') || choice="Done"
+        case $choice in
+        "+ Add tracks")
+            mapfile -t add < <(pick_tracks "Add to $name")
+            ((${#add[@]})) && append_tracks "$work" "${add[@]}"
+            ;;
+        "- Remove tracks"*)
+            : >"$TMP/none"
+            mapfile -t drop < <(awk '!/^[[:space:]]*(#|$)/ { print NR "\t" $0 }' "$work" |
+                SHELL=/bin/bash fzf --reverse --multi --no-sort --delimiter='\t' --with-nth=2 --prompt="Remove from $name > " \
+                    --header='TAB mark · ^A all · ENTER remove' \
+                    --preview="$(printf %q "$SELF") __marked remove $(printf %q "$TMP/none") {+f}" --preview-window='right:45%:wrap' \
+                    --bind 'tab:toggle+down+refresh-preview,shift-tab:toggle+up+refresh-preview' \
+                    --bind 'ctrl-a:select-all+refresh-preview' --marker='✘' --pointer='▶' |
+                cut -f1)
+            if ((${#drop[@]})); then
+                expr=$(printf '%sd;' "${drop[@]}")
+                sed -i "$expr" "$work"
+            fi
+            ;;
+        "Cancel"*)
+            echo "Cancelled. No changes were made."
+            exit 0
+            ;;
+        *) break ;;
+        esac
+    done
+    apply_edit edit "$file" "$work"
+}
+
+# ------------------------------------------------------------------ smart ---
+# build_smart OUTDIR UNPLAYED — writes the would-be smart playlists to OUTDIR
+build_smart() {
+    local out=$1 unplayed=$2
+
+    # smart-top: most played tracks. Play counts are summed per track, paths
+    # are normalised to ../Music/…, and anything outside the Music folder or
+    # no longer on disk (e.g. sound effects mpv also logged) is skipped.
+    if [[ -s "$PLAYCOUNTS" ]]; then
+        awk -F '\t' '
+            { p = $3
+              if (p ~ /\/[Mm]usic\//) sub(/^.*\/[Mm]usic\//, "", p)
+              else if (p ~ /^\//) next
+              sum[p] += $1 }
+            END { for (p in sum) printf "%d\t%s\n", sum[p], p }' "$PLAYCOUNTS" |
+            sort -t $'\t' -k1,1nr -k2,2 |
+            while IFS=$'\t' read -r _ rel; do
+                [[ -f "$MUSIC_DIR/$rel" ]] && printf '../Music/%s\n' "$rel"
+            done | head -n "$TOP_COUNT" >"$out/smart-top.m3u8"
+    fi
+
+    [[ -f "$BEETS_DB" ]] || die "beets library not found: $BEETS_DB"
+    sqlite3 -separator $'\t' "$BEETS_DB" "
+        SELECT REPLACE(COALESCE(NULLIF(a.genres, ''), i.genres, ''), char(92) || char(9216), ';'),
+               CAST(i.path AS TEXT)
+        FROM items i
+        LEFT JOIN albums a ON i.album_id = a.id
+        ORDER BY i.path;" |
+        awk -F '\t' -v out="$out" -v unplayed="$unplayed" -v log_file="$PLAYCOUNTS" '
+        BEGIN {
+            if (unplayed) {
+                while ((getline line < log_file) > 0) {
+                    split(line, cols, "\t"); rel = cols[3]
+                    sub(/^.*\/[Mm]usic\//, "", rel)
+                    played["../Music/" rel] = 1
+                }
+                close(log_file)
+                printf "" > (out "/smart-unplayed.m3u8")
+            }
+        }
+        {
+            rel = $2
+            sub(/^.*\/[Mm]usic\//, "", rel); sub(/^\.\.\/[Mm]usic\//, "", rel)
+            rel = "../Music/" rel
+            if (unplayed && !(rel in played)) print rel > (out "/smart-unplayed.m3u8")
+            if ($1 == "") next
+            n = split($1, genres, ";")
+            for (i = 1; i <= n; i++) {
+                slug = tolower(genres[i]); gsub(/[^a-z0-9]+/, "-", slug); gsub(/^-+|-+$/, "", slug)
+                if (slug != "" && !seen[slug, rel]++) print rel > (out "/smart-genre-" slug ".m3u8")
+            }
+        }'
+}
+
+cmd_smart() {
+    local unplayed=0 a out="$TMP/smart" f name cur add del total=0 n_new=0 n_mod=0 n_del=0 n_same=0 perms=()
+    for a in "$@"; do
+        case $a in
+        --unplayed) unplayed=1 ;;
+        *) die "unknown option for smart: $a" ;;
+        esac
+    done
+    command -v sqlite3 >/dev/null || die "sqlite3 not found"
+    mkdir -p "$out" "$PLAYLIST_DIR"
+    echo "Building smart playlists…"
+    build_smart "$out" "$unplayed"
+    [[ -s "$PLAYCOUNTS" ]] || echo "  (smart-top skipped: no play history in $(tilde "$PLAYCOUNTS") yet)"
+
+    printf '\n%sSmart playlists in %s%s\n' "$BLD" "$(tilde "$PLAYLIST_DIR")" "$RST"
+    # new and changed: everything we built
+    for f in "$out"/*.m3u8; do
+        [[ -e "$f" ]] || continue
+        name=$(basename -- "$f") cur="$PLAYLIST_DIR/$name"
+        if [[ ! -f "$cur" ]]; then
+            printf '  %s%-9s%s %-12s %s\n' "$CYN" '[NEW]' "$RST" "+$(track_count "$f")" "$name"
+            n_new=$((n_new + 1))
+        elif cmp -s "$f" "$cur"; then
+            n_same=$((n_same + 1))
+            [[ -x "$cur" ]] && perms+=("$cur")
+            continue
+        else
+            add=$(comm -13 <(grep -v '^#' "$cur" | sort -u) <(sort -u "$f") | grep -c .)
+            del=$(comm -23 <(grep -v '^#' "$cur" | sort -u) <(sort -u "$f") | grep -c .)
+            if ((add + del)); then
+                printf '  %s%-9s%s %-12s %s\n' "$YEL" '[MODIFY]' "$RST" "+$add -$del" "$name"
+            else
+                printf '  %s%-9s%s %-12s %s\n' "$YEL" '[ORDER]' "$RST" "reordered" "$name"
+            fi
+            n_mod=$((n_mod + 1))
+        fi
+    done
+    # genre playlists that no longer have any tracks
+    for f in "$PLAYLIST_DIR"/smart-genre-*.m3u8; do
+        [[ -e "$f" ]] || continue
+        name=$(basename -- "$f")
+        [[ -e "$out/$name" ]] && continue
+        printf '  %s%-9s%s %-12s %s\n' "$RED" '[DELETE]' "$RST" "-$(track_count "$f")" "$name"
+        n_del=$((n_del + 1))
+    done
+    for f in "${perms[@]}"; do
+        printf '  %-9s %-12s %s\n' '[PERMS]' '755 → 644' "$(basename -- "$f")"
+    done
+    total=$((n_new + n_mod + n_del))
+    if ((total + ${#perms[@]} == 0)); then
+        echo "  (no changes)"
+        echo "Already up to date."
+        exit 0
+    fi
+    printf '\nSummary: %d new, %d modified, %d deleted, %d unchanged.\n\n' "$n_new" "$n_mod" "$n_del" "$n_same"
+    confirm smart "$n_new new, $n_mod modified, $n_del deleted"
+
+    for f in "$out"/*.m3u8; do
+        [[ -e "$f" ]] || continue
+        cmp -s "$f" "$PLAYLIST_DIR/$(basename -- "$f")" || write_file "$f" "$PLAYLIST_DIR/$(basename -- "$f")" || die "couldn't write $(basename -- "$f")"
+    done
+    for f in "$PLAYLIST_DIR"/smart-genre-*.m3u8; do
+        [[ -e "$f" && ! -e "$out/$(basename -- "$f")" ]] && rm -f -- "$f"
+    done
+    ((${#perms[@]})) && chmod 644 -- "${perms[@]}"
+    echo "✓ Smart playlists updated in $(tilde "$PLAYLIST_DIR")"
+}
+
+# ----------------------------------------------------------------- switch ---
+shopt -s extglob
+
+# switch_name NAME — safe for FAT32/exFAT and Switch homebrew players
+switch_name() {
+    local name=$1
+    name="${name//[’‘]/\'}"       # curly single quotes → '
+    name="${name//[“”｜]/ }"      # curly double quotes, full-width bars → space
+    if command -v iconv &>/dev/null; then # accents → ASCII (unmapped → '?')
+        name=$(printf '%s' "$name" | iconv -f UTF-8 -t ASCII//TRANSLIT//IGNORE 2>/dev/null)
+    fi
+    name=$(printf '%s' "$name" | LC_ALL=C tr -cd '[:print:]' | tr '\\/:*?"<>|' '         ')
+    name="${name//+( )/ }"
+    name="${name##+([ .])}"
+    name="${name%%+([ .])}"
+    [[ "${name^^}" =~ ^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$ ]] && name="_${name}"
+    name="${name:0:200}"
+    name="${name%%+([ .])}"
+    printf '%s' "$name"
+}
+
+cmd_switch() {
+    local file dest pl_dir music name target raw src base clean parent out i=0
+    local -a srcs=() outs=() missing=()
+    local -A planned=()
+    case $# in
+    2) file=$1 dest=$2 ;;
+    1)
+        dest=$1
+        file=$(choose_playlist) || exit 0
+        [[ -n "$file" ]] || exit 0
+        ;;
+    *) die "usage: playlist switch [PLAYLIST] DEST" ;;
+    esac
+    command -v ffmpeg >/dev/null || die "ffmpeg not found (needed to convert to MP3)"
+    local want=$file
+    file=$(playlist_file "$want") || die "no playlist '$want' in $(tilde "$PLAYLIST_DIR")"
+    [[ -d "$dest" ]] || die "destination folder not found: $dest"
+
+    pl_dir=$(dirname -- "$(realpath -- "$file")")
+    music="$(dirname -- "$pl_dir")/Music"
+    name=$(switch_name "$(basename -- "${file%.*}")")
+    target="$dest/$name"
+
+    while IFS= read -r raw; do
+        [[ -z "$raw" ]] && continue
+        if [[ "$raw" == /storage/*/Music/* ]]; then # Android paths
+            src="$music/${raw#/storage/*/Music/}"
+        elif [[ "$raw" == /* ]]; then
+            src=$raw
+        else
+            src="$pl_dir/$raw"
+        fi
+        [[ -f "$src" ]] || {
+            missing+=("$raw")
+            continue
+        }
+        base=$(basename -- "$src")
+        base=${base%.*}
+        clean="${base##+([0-9])+( )}" # drop leading track numbers
+        parent=$(basename -- "$(dirname -- "$src")")
+        if [[ "$parent" == Collections ]]; then
+            out=$(switch_name "$clean")
+        else
+            out=$(switch_name "$(basename -- "$(dirname -- "$(dirname -- "$src")")") - $clean")
+        fi
+        out="${out:-track}.mp3"
+        [[ -n "${planned[$out]:-}" || -f "$target/$out" ]] && {
+            planned[$out]=1
+            continue
+        }
+        planned[$out]=1
+        srcs+=("$src") outs+=("$out")
+    done < <(sed '1s/^\xef\xbb\xbf//' "$file" | tr -d '\r' | grep -v '^#')
+
+    printf '\n%sCopy %s → %s%s\n' "$BLD" "$(basename -- "$file")" "$(tilde "$target")" "$RST"
+    for out in "${outs[@]}"; do printf '  %s%-9s%s %s\n' "$GRN" '[NEW]' "$RST" "$out"; done
+    for raw in "${missing[@]}"; do printf '  %s%-9s%s %s\n' "$RED" '[MISSING]' "$RST" "$raw"; done
+    local skipped=$((${#planned[@]} - ${#outs[@]}))
+    printf '\nSummary: %d to convert, %d already there, %d missing (skipped).\n\n' "${#outs[@]}" "$skipped" "${#missing[@]}"
+    ((${#outs[@]})) || {
+        echo "Nothing to copy."
+        exit 0
+    }
+    confirm switch "${#outs[@]} MP3s into $(tilde "$target")"
+
+    mkdir -p -- "$target" || die "can't create $target"
+    for i in "${!outs[@]}"; do
+        printf '[%d/%d] %s\n' "$((i + 1))" "${#outs[@]}" "${outs[$i]}"
+        ffmpeg -nostdin -err_detect ignore_err -loglevel error -i "${srcs[$i]}" -vn -codec:a libmp3lame -b:a 320k \
+            -map_metadata 0 -id3v2_version 3 "$target/${outs[$i]}" || echo "  ✘ conversion failed" >&2
+    done
+    echo "✓ Copied to $(tilde "$target")"
+}
+
+# ------------------------------------------------------------------ check ---
+DEAD_LIMIT=4 # refuse when more than 1/DEAD_LIMIT of all entries look dead
+
+# cmd_check [NAME] — dead entries in your playlists (smart-* are rebuilt by
+# `playlist smart`, so they're left out)
+cmd_check() {
+    local files=() f dir entry i=0 n_total=0 n_dead=0 n_lists=0
+    local -a works=() deads=()
+    [[ -d "$MUSIC_DIR" && -n "$(ls -A -- "$MUSIC_DIR" 2>/dev/null)" ]] ||
+        die "the music folder isn't available at $(tilde "$MUSIC_DIR")$(where_from). Is it mounted?"
+    if (($#)); then
+        f=$(playlist_file "$*") || die "no playlist '$*' in $(tilde "$PLAYLIST_DIR")"
+        files=("$f")
+    else
+        mapfile -t files < <(find "$PLAYLIST_DIR" -maxdepth 1 -type f -iname '*.m3u8' ! -name 'smart-*' | sort)
+    fi
+
+    for f in "${files[@]}"; do
+        dir=$(dirname -- "$f")
+        works[i]="$TMP/check-$i" deads[i]="$TMP/dead-$i"
+        : >"${works[i]}"
+        : >"${deads[i]}"
+        while IFS= read -r entry || [[ -n "$entry" ]]; do
+            if [[ "$entry" =~ ^[[:space:]]*(#|$) ]]; then
+                printf '%s\n' "$entry" >>"${works[i]}"
+                continue
+            fi
+            n_total=$((n_total + 1))
+            if [[ "$entry" == /* && -e "$entry" ]] || [[ "$entry" != /* && -e "$dir/$entry" ]]; then
+                printf '%s\n' "$entry" >>"${works[i]}"
+            else
+                printf '%s\n' "$entry" >>"${deads[i]}"
+                n_dead=$((n_dead + 1))
+            fi
+        done <"$f"
+        i=$((i + 1))
+    done
+
+    local checked
+    checked="Checked ${#files[@]} playlist$( ((${#files[@]} == 1)) || echo s) ($(printf "%'d" "$n_total") entries)"
+    if ((n_dead == 0)); then
+        printf '%s: no dead entries.\n' "$checked"
+        exit 0
+    fi
+    if ((n_dead * DEAD_LIMIT > n_total)); then
+        printf '%s%d of %d entries look dead.%s That is more than a quarter, so the music folder\n' "$RED" "$n_dead" "$n_total" "$RST"
+        echo "is probably not fully mounted. Nothing will be removed; check the mount and run again."
+        exit 1
+    fi
+    for i in "${!files[@]}"; do [[ -s "${deads[i]}" ]] && n_lists=$((n_lists + 1)); done
+    printf '%s: %s%d dead entr%s in %d of them.%s\n\n' "$checked" "$BLD" "$n_dead" "$( ((n_dead == 1)) && echo y || echo ies)" "$n_lists" "$RST"
+    for i in "${!files[@]}"; do
+        [[ -s "${deads[i]}" ]] || continue
+        printf '%s\n' "$(basename -- "${files[i]}")"
+        while IFS= read -r entry; do
+            printf '  %s%-9s%s %s\n' "$RED" '[REMOVE]' "$RST" "$entry"
+        done <"${deads[i]}"
+    done
+    printf '\nWere these tracks deleted on purpose? If not, restore them and answer no.\n\n'
+    confirm check "remove $n_dead entries from $n_lists playlists"
+    for i in "${!files[@]}"; do
+        [[ -s "${deads[i]}" ]] || continue
+        write_file "${works[i]}" "${files[i]}" || die "couldn't write ${files[i]}"
+    done
+    echo "✓ Removed $n_dead dead entries"
+}
+
+# ------------------------------------------------- picker callbacks (fzf) ---
+case ${1:-} in
+__list) # GENRE_FILE — tracks of the chosen genre, or all
+    g=$(cat -- "$2" 2>/dev/null)
+    if [[ -n "$g" ]]; then list_genre "$g"; else list_all; fi
+    exit 0
+    ;;
+__choose-genre) # GENRE_FILE
+    find "$PLAYLIST_DIR" -maxdepth 1 -name 'smart-genre-*.m3u8' -printf '%f\n' |
+        sed 's/^smart-genre-//; s/\.m3u8$//' | sort |
+        fzf --height=40% --reverse --prompt='Genre > ' >"$2"
+    exit 0
+    ;;
+__marked) # KIND SAVED_FILE SELECTED_FILE
+    show_marked "$2" "$3" "$4"
+    exit 0
+    ;;
+__prompt) # GENRE_FILE PROMPT
+    g=$(cat -- "$2" 2>/dev/null)
+    if [[ -n "$g" ]]; then printf '%s [%s] > ' "$3" "$g"; else printf '%s > ' "$3"; fi
+    exit 0
+    ;;
+esac
+
+# ------------------------------------------------------------------- main ---
+cmd=${1:-}
+shift 2>/dev/null
+case $cmd in
+new | edit | switch) command -v fzf >/dev/null || die "fzf not found" ;;
+esac
+case $cmd in
+new) cmd_new "$@" ;;
+edit) cmd_edit "$@" ;;
+smart) cmd_smart "$@" ;;
+switch) cmd_switch "$@" ;;
+check) cmd_check "$@" ;;
+-h | --help | help | '') usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

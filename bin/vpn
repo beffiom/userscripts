@@ -1,0 +1,724 @@
+#!/usr/bin/env bash
+# vpn — WireGuard profiles with a killswitch and LAN blocking (nftables),
+# from the CLI or a vicinae menu. Internal names (the wgcli_* firewall tables,
+# /tmp/wgcli-$UID, ~/.local/state/wgcli) keep the old name so existing
+# settings and an armed killswitch carry over.
+set -uo pipefail
+
+usage() {
+    cat <<EOF
+vpn — WireGuard VPN with killswitch and LAN blocking
+
+Usage: vpn [-d] [COMMAND]
+
+Commands:
+  status                        connection, killswitch and LAN state (default)
+  up                            pick a profile and connect (fzf)
+  down                          disconnect
+  killswitch [on|off|toggle]    block traffic outside the tunnel
+  lan [on|off|auto|toggle]      block the local network (auto: on untrusted Wi-Fi)
+  doctor                        check dependencies and setup
+
+Options:
+  -d                            open the vicinae menu
+  -h                            show this help
+EOF
+}
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+WG_DIR="$HOME/.config/wireguard/profiles" # Directory containing your .conf files
+RUNTIME_DIR="/tmp/wgcli-$UID"             # Holds <=15-char symlinks & server list cache
+STATE_DIR="$HOME/.local/state/wgcli"      # Persists killswitch & LAN isolation settings
+HANDSHAKE_MAX_AGE=180                     # Seconds before a tunnel is considered stale (3 mins)
+LOAD_CACHE_TTL=60                         # Seconds to cache Windscribe server load JSON
+
+# Firewall Defaults & Trusted Networks
+KILLSWITCH_DEFAULT="on"                                       # "on" or "off" (armed during active tunnel)
+LAN_MODE_DEFAULT="auto"                                       # "on", "off", or "auto" (blocks LAN on untrusted Wi-Fi)
+TRUSTED_SSIDS=("MakeWifiGreatAgain", "MakeWifiGreatAgain_5G") # Add trusted home/office Wi-Fi SSIDs here
+
+mkdir -p "$RUNTIME_DIR" "$STATE_DIR"
+
+ASKPASS_BIN="${SSH_ASKPASS:-}"
+if [ -z "$ASKPASS_BIN" ] || [ ! -x "$ASKPASS_BIN" ]; then
+    for candidate in \
+        /usr/bin/lxqt-openssh-askpass \
+        /usr/libexec/openssh/lxqt-openssh-askpass \
+        /usr/libexec/lxqt-openssh-askpass; do
+        if [ -x "$candidate" ]; then
+            ASKPASS_BIN="$candidate"
+            break
+        fi
+    done
+fi
+
+# ==============================================================================
+# HELPERS
+# ==============================================================================
+UI_CONTEXT="cli" # "cli" or "vicinae"
+
+run_sudo() {
+    if sudo -n true 2>/dev/null; then
+        sudo "$@"
+        return $?
+    fi
+
+    if [[ "$UI_CONTEXT" == "cli" && -t 0 ]]; then
+        sudo "$@"
+        return $?
+    fi
+
+    if [ -x "$ASKPASS_BIN" ]; then
+        SUDO_ASKPASS="$ASKPASS_BIN" sudo -A "$@"
+        return $?
+    fi
+
+    show_output "Authentication Error" "Askpass helper not found at $ASKPASS_BIN"
+    return 1
+}
+
+refresh_bar() {
+    pkill -RTMIN+3 mangobar 2>/dev/null || true
+    pkill -RTMIN+4 mangobar 2>/dev/null || true
+}
+
+# Menu screens use lib/vmenu.sh: in vicinae, Esc goes back to the main menu.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+cancelled() { # a prompt was dismissed: back in the vicinae menu, plain exit on the CLI
+    [[ "$UI_CONTEXT" == "vicinae" ]] && return "$VM_BACK"
+    return 0
+}
+
+show_output() {
+    local title="$1"
+    local body="$2"
+
+    if [[ "$UI_CONTEXT" == "vicinae" ]]; then
+        # (connected/disconnected: mango-watcher announces every VPN change, drops included)
+        [[ "$title" == "VPN Connected" || "$title" == "VPN Disconnected" ]] && return 0
+        local urgency=normal
+        [[ "$title" == *Error* ]] && urgency=critical
+        notify-send -a vpn -u "$urgency" "$title" "$body"
+    else
+        printf "=== %s ===\n%s\n" "$title" "$body"
+    fi
+}
+
+# Converts "Windscribe-Boston-MIT-WG.conf" -> "Boston (MIT)"
+format_name() {
+    local base
+    base=$(basename "$1" .conf)
+    IFS='-' read -r _ city sub _ <<<"$base"
+    if [[ -n "${city:-}" && -n "${sub:-}" ]]; then
+        echo "${city} (${sub})"
+    else
+        echo "$base"
+    fi
+}
+
+# Fetches and caches Windscribe server load, printing "normalized_key\t[18%]" lines
+get_server_loads() {
+    local cache_file="$RUNTIME_DIR/serverlist.json"
+    local now mtime age
+    now=$(date +%s)
+
+    if [ -f "$cache_file" ]; then
+        mtime=$(stat -c %Y "$cache_file" 2>/dev/null || echo 0)
+        age=$((now - mtime))
+    else
+        age=$((LOAD_CACHE_TTL + 1))
+    fi
+
+    if [ "$age" -gt "$LOAD_CACHE_TTL" ]; then
+        local tmp_json
+        tmp_json=$(mktemp "$RUNTIME_DIR/serverlist.XXXXXX")
+        if curl -sf --max-time 2 "https://windscribe.com{now}" -o "$tmp_json" 2>/dev/null; then
+            mv -f "$tmp_json" "$cache_file"
+        else
+            rm -f "$tmp_json"
+        fi
+    fi
+
+    [ ! -s "$cache_file" ] && return 0
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$cache_file" <<'PY' 2>/dev/null
+import json, re, sys
+
+def norm(s):
+    return re.sub(r'[^a-z0-9]', '', s.lower())
+
+try:
+    with open(sys.argv[1], 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    for region in data.get('data', []):
+        for group in region.get('groups', []):
+            city = norm(group.get('city', ''))
+            nick = norm(group.get('nick', ''))
+            if not city or not nick:
+                continue
+            nodes = group.get('nodes', [])
+            health = group.get('health')
+            if not nodes:
+                tag = "[OFFLINE]"
+            elif health is not None:
+                tag = f"[{health}%]"
+            else:
+                continue
+            print(f"{city}:{nick}\t{tag}")
+except Exception:
+    pass
+PY
+    fi
+}
+
+# Generates a deterministic, valid <=15-char interface symlink for any .conf file
+get_safe_conf() {
+    local orig_conf="$1"
+    local base hash safe_iface safe_conf
+    base=$(basename "$orig_conf" .conf)
+
+    if [ ${#base} -le 15 ] && [[ ! "$base" =~ [^a-zA-Z0-9_=+.-] ]]; then
+        echo "$orig_conf"
+        return 0
+    fi
+
+    IFS='-' read -r _ city _ <<<"$base"
+    city=$(printf "%s" "${city:-vpn}" | tr -cd 'a-zA-Z0-9' | cut -c1-6)
+    hash=$(printf "%s" "$base" | sha256sum | cut -c1-5)
+    safe_iface="wg-${city}-${hash}"
+    safe_conf="$RUNTIME_DIR/${safe_iface}.conf"
+
+    ln -sf "$orig_conf" "$safe_conf"
+    echo "$safe_conf"
+}
+
+get_active_iface() {
+    ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | head -n1
+}
+
+find_orig_conf_by_iface() {
+    local iface="$1"
+    if [ -L "$RUNTIME_DIR/$iface.conf" ]; then
+        readlink -f "$RUNTIME_DIR/$iface.conf"
+    elif [ -f "$WG_DIR/$iface.conf" ]; then
+        echo "$WG_DIR/$iface.conf"
+    fi
+}
+
+find_runtime_conf_by_iface() {
+    local iface="$1"
+    if [ -e "$RUNTIME_DIR/$iface.conf" ]; then
+        echo "$RUNTIME_DIR/$iface.conf"
+    elif [ -f "$WG_DIR/$iface.conf" ]; then
+        echo "$WG_DIR/$iface.conf"
+    else
+        echo "$iface"
+    fi
+}
+
+# ==============================================================================
+# STATE & WIFI HELPERS
+# ==============================================================================
+get_setting() {
+    local name="$1"
+    local default="$2"
+    local file="$STATE_DIR/$name"
+    if [ -f "$file" ]; then
+        cat "$file"
+    else
+        echo "$default"
+    fi
+}
+
+set_setting() {
+    local name="$1"
+    local val="$2"
+    printf "%s" "$val" >"$STATE_DIR/$name"
+}
+
+get_current_ssid() {
+    if command -v iwgetid >/dev/null 2>&1; then
+        iwgetid -r 2>/dev/null || true
+    elif command -v nmcli >/dev/null 2>&1; then
+        nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}'
+    elif command -v iw >/dev/null 2>&1; then
+        iw dev 2>/dev/null | awk '/ssid/ {$1=""; sub(/^ /, ""); print; exit}'
+    fi
+}
+
+is_trusted_ssid() {
+    local current="$1"
+    [ -z "$current" ] && return 1
+    for trusted in "${TRUSTED_SSIDS[@]}"; do
+        if [[ "$current" == "$trusted" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_lan_block_flag() {
+    local lan_mode="$1"
+    local ssid="${2:-}"
+    if [[ "$lan_mode" == "on" ]]; then
+        echo "yes"
+    elif [[ "$lan_mode" == "auto" && -n "$ssid" ]] && ! is_trusted_ssid "$ssid"; then
+        echo "yes"
+    else
+        echo "no"
+    fi
+}
+
+# Executes wg-quick down/up (if passed) AND updates nftables rules in ONE sudo session
+apply_root_ops() {
+    local down_conf="$1"    # "" if none
+    local up_conf="$2"      # "" if none
+    local ks_mode="$3"      # "on" | "off"
+    local should_block="$4" # "yes" | "no"
+
+    run_sudo bash -s "$down_conf" "$up_conf" "$ks_mode" "$should_block" <<'ROOT_EOF'
+set -u
+down_conf="$1"
+up_conf="$2"
+ks_mode="$3"
+should_block="$4"
+
+if [[ -n "$down_conf" ]]; then
+    if ! wg-quick down "$down_conf" >/dev/null 2>&1; then
+        echo "Failed to bring down active profile: $down_conf" >&2
+        exit 1
+    fi
+fi
+
+if [[ -n "$up_conf" ]]; then
+    if ! wg_out=$(wg-quick up "$up_conf" 2>&1); then
+        echo "$wg_out" >&2
+        exit 2
+    fi
+fi
+
+wg_if=$(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | head -n1)
+
+if [[ "$ks_mode" == "off" || -z "$wg_if" ]]; then
+    nft delete table inet wgcli_killswitch 2>/dev/null || true
+else
+    fwmark=$(wg show "$wg_if" fwmark 2>/dev/null || echo "0xca6c")
+    [[ -z "$fwmark" || "$fwmark" == "off" ]] && fwmark="0xca6c"
+    nft -f - <<EOF
+table inet wgcli_killswitch {
+  chain output {
+    type filter hook output priority -10; policy accept;
+    oifname "lo" accept
+    oifname "$wg_if" accept
+    meta mark $fwmark accept
+    udp sport 68 udp dport 67 accept
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept
+    ip6 daddr { fc00::/7, fe80::/10 } accept
+    counter drop
+  }
+}
+EOF
+fi
+
+if [[ -z "$wg_if" || "$should_block" == "no" ]]; then
+    nft delete table inet wgcli_lan_block 2>/dev/null || true
+else
+    nft -f - <<EOF
+table inet wgcli_lan_block {
+  chain output {
+    type filter hook output priority -5; policy accept;
+    oifname "$wg_if" accept
+    udp sport 68 udp dport 67 accept
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+    ip6 daddr { fc00::/7, fe80::/10 } counter drop
+  }
+  chain input {
+    type filter hook input priority -5; policy accept;
+    iifname "$wg_if" accept
+    ct state established,related accept
+    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+    ip6 saddr { fc00::/7, fe80::/10 } counter drop
+  }
+}
+EOF
+fi
+ROOT_EOF
+}
+
+sync_firewall_rules() {
+    local ks_mode lan_mode ssid should_block
+    ks_mode=$(get_setting "killswitch" "$KILLSWITCH_DEFAULT")
+    lan_mode=$(get_setting "lan_mode" "$LAN_MODE_DEFAULT")
+    ssid=$(get_current_ssid)
+    should_block=$(resolve_lan_block_flag "$lan_mode" "$ssid")
+
+    apply_root_ops "" "" "$ks_mode" "$should_block"
+}
+
+# ==============================================================================
+# COMMANDS
+# ==============================================================================
+cmd_status() {
+    local active ks_mode lan_mode ssid
+    active=$(get_active_iface)
+    ks_mode=$(get_setting "killswitch" "$KILLSWITCH_DEFAULT")
+    lan_mode=$(get_setting "lan_mode" "$LAN_MODE_DEFAULT")
+    ssid=$(get_current_ssid)
+
+    # Single root query for firewall tables + handshake timestamp
+    local root_info ks_active lan_active latest_hs
+    root_info=$(
+        run_sudo bash -s "${active:-}" <<'ROOT_EOF'
+active="$1"
+nft list table inet wgcli_killswitch &>/dev/null && ks="armed" || ks="disarmed"
+nft list table inet wgcli_lan_block &>/dev/null && lan="blocked" || lan="allowed"
+hs=""
+if [[ -n "$active" ]]; then
+hs=$(wg show "$active" latest-handshakes 2>/dev/null | awk '{print $2}' | head -n1)
+fi
+printf "%s\t%s\t%s\n" "$ks" "$lan" "$hs"
+ROOT_EOF
+    )
+    IFS=$'\t' read -r ks_active lan_active latest_hs <<<"$root_info"
+    ks_active="${ks_active:-unknown}"
+    lan_active="${lan_active:-unknown}"
+    if [ -z "$active" ]; then
+        local msg
+        msg=$(
+            printf "Status: Not connected\nKillswitch: %s (%s)\nLAN Mode: %s (%s)\nWi-Fi SSID: %s"
+            "$ks_mode" "$ks_active" "$lan_mode" "$lan_active" "${ssid:-Wired/None}"
+        )
+        show_output "VPN Status" "$msg"
+        return 0
+    fi
+    local orig_conf display_name
+    orig_conf=$(find_orig_conf_by_iface "$active")
+    display_name=$(format_name "${orig_conf:-$active}")
+    local now age hs_status
+    now=$(date +%s)
+    if [[ -z "$latest_hs" || "$latest_hs" -eq 0 ]]; then
+        hs_status="No handshake yet"
+    else
+        age=$((now - latest_hs))
+        if [ "$age" -gt "$HANDSHAKE_MAX_AGE" ]; then
+            hs_status="Stale (${age}s ago)"
+        else
+            hs_status="Healthy (${age}s ago)"
+        fi
+    fi
+    local pub_ip vpn_ip
+    vpn_ip=$(ip -4 -o addr show dev "$active" 2>/dev/null | awk '{print $4}')
+    pub_ip=$(curl -s --max-time 2 https://ifconfig.me 2>/dev/null || echo "Unreachable")
+    local msg
+    msg=$(
+        printf "Profile: %s (%s)\nHandshake: %s\nTunnel IP: %s\nPublic IP: %s\nKillswitch: %s (%s)\nLAN Mode: %s (%s)\nWi-Fi SSID: %s"
+        "$display_name" "$active" "$hs_status" "${vpn_ip:-unknown}" "$pub_ip"
+        "$ks_mode" "$ks_active" "$lan_mode" "$lan_active" "${ssid:-Wired/None}"
+    )
+    show_output "VPN Status: $display_name" "$msg"
+}
+cmd_up() {
+    local active active_orig_conf
+    active=$(get_active_iface)
+    active_orig_conf=""
+    if [ -n "$active" ]; then
+        active_orig_conf=$(find_orig_conf_by_iface "$active")
+    fi
+    shopt -s nullglob
+    local files=("$WG_DIR"/*.conf)
+    shopt -u nullglob
+    if [ ${#files[@]} -eq 0 ]; then
+        show_output "WireGuard Error" "No .conf profiles found in $WG_DIR"
+        return 1
+    fi
+    declare -A load_map
+    while IFS=$'\t' read -r key tag; do
+        [ -n "$key" ] && load_map["$key"]="$tag"
+    done < <(get_server_loads)
+    declare -A profile_map
+    local menu_items=()
+    for f in "${files[@]}"; do
+        local base label load_tag="" badge="" display_item
+        base=$(basename "$f" .conf)
+        label=$(format_name "$f")
+
+        IFS='-' read -r _ raw_city raw_sub _ <<<"$base"
+        if [[ -n "${raw_city:-}" && -n "${raw_sub:-}" ]]; then
+            local norm_key
+            norm_key="$(printf "%s" "$raw_city" | tr -cd 'a-zA-Z0-9' | tr '[:upper:]' '[:lower:]'):$(printf "%s" "$raw_sub" | tr -cd 'a-zA-Z0-9' | tr '[:upper:]' '[:lower:]')"
+            if [[ -n "${load_map[$norm_key]:-}" ]]; then
+                load_tag=" ${load_map[$norm_key]}"
+            fi
+        fi
+
+        if [[ -n "$active_orig_conf" && "$(readlink -f "$f")" == "$active_orig_conf" ]]; then
+            badge=" [active]"
+        fi
+
+        display_item="${label}${load_tag}${badge}"
+        menu_items+=("$display_item")
+        profile_map["$display_item"]="$f"
+    done
+
+    local selection=""
+    if [[ "$UI_CONTEXT" == "vicinae" ]]; then
+        selection=$(printf "%s\n" "${menu_items[@]}" | vm_pick -n "VPN" -p "Select WireGuard Profile" -s "Profiles ({count})")
+    else
+        if ! command -v fzf >/dev/null 2>&1; then
+            echo "Error: fzf is not installed." >&2
+            return 1
+        fi
+        selection=$(printf "%s\n" "${menu_items[@]}" | fzf --prompt="WireGuard Profile > ")
+    fi
+
+    # Strip any trailing carriage return from dmenu/fzf output
+    selection="${selection%$'\r'}"
+    if [ -z "$selection" ]; then
+        cancelled
+        return
+    fi
+
+    if [[ -z "${profile_map[$selection]+_}" ]]; then
+        show_output "WireGuard Error" "Could not map selection '$selection' to a profile."
+        return 1
+    fi
+
+    local target_conf target_name safe_target_conf
+    target_conf="${profile_map[$selection]}"
+    target_name=$(format_name "$target_conf")
+    if [[ -n "$active_orig_conf" && "$(readlink -f "$target_conf")" == "$active_orig_conf" ]]; then
+        sync_firewall_rules
+        show_output "WireGuard" "$target_name is already active."
+        return 0
+    fi
+    local down_conf=""
+    if [ -n "$active" ]; then
+        down_conf=$(find_runtime_conf_by_iface "$active")
+    fi
+    safe_target_conf=$(get_safe_conf "$target_conf")
+    local ks_mode lan_mode ssid should_block err_out
+    ks_mode=$(get_setting "killswitch" "$KILLSWITCH_DEFAULT")
+    lan_mode=$(get_setting "lan_mode" "$LAN_MODE_DEFAULT")
+    ssid=$(get_current_ssid)
+    should_block=$(resolve_lan_block_flag "$lan_mode" "$ssid")
+    if err_out=$(apply_root_ops "$down_conf" "$safe_target_conf" "$ks_mode" "$should_block" 2>&1); then
+        refresh_bar
+        show_output "VPN Connected" "Switched to $target_name"
+    else
+        refresh_bar
+        show_output "VPN Connection Failed" "Could not start $target_name: $err_out"
+        return 1
+    fi
+}
+cmd_down() {
+    local active
+    active=$(get_active_iface)
+    if [ -z "$active" ]; then
+        sync_firewall_rules
+        show_output "WireGuard Error" "No active WireGuard profile found to bring down."
+        return 1
+    fi
+    local active_runtime_conf active_orig_conf active_name err_out
+    active_runtime_conf=$(find_runtime_conf_by_iface "$active")
+    active_orig_conf=$(find_orig_conf_by_iface "$active")
+    active_name=$(format_name "${active_orig_conf:-$active}")
+    if err_out=$(apply_root_ops "$active_runtime_conf" "" "off" "no" 2>&1); then
+        refresh_bar
+        show_output "VPN Disconnected" "Brought down $active_name"
+    else
+        show_output "WireGuard Error" "Failed to bring down $active_name: $err_out"
+        return 1
+    fi
+}
+cmd_killswitch() {
+    local arg="${1:-}"
+    local current
+    current=$(get_setting "killswitch" "$KILLSWITCH_DEFAULT")
+    if [ -z "$arg" ]; then
+        if [[ "$UI_CONTEXT" == "vicinae" ]]; then
+            arg=$(printf "on\noff\n" | vm_pick -n "VPN" -p "Killswitch (current: $current)" -s "Killswitch") || {
+                cancelled
+                return
+            }
+        else
+            arg="toggle"
+        fi
+    fi
+    case "$arg" in
+    on | off)
+        set_setting "killswitch" "$arg"
+        ;;
+    toggle)
+        if [[ "$current" == "on" ]]; then
+            set_setting "killswitch" "off"
+        else
+            set_setting "killswitch" "on"
+        fi
+        ;;
+    *)
+        show_output "Killswitch Error" "Invalid option '$arg'. Use: on, off, or toggle"
+        return 1
+        ;;
+    esac
+    local updated
+    updated=$(get_setting "killswitch" "$KILLSWITCH_DEFAULT")
+    sync_firewall_rules
+    refresh_bar
+    show_output "Killswitch Updated" "Killswitch setting is now: $updated"
+}
+cmd_lan() {
+    local arg="${1:-}"
+    local current
+    current=$(get_setting "lan_mode" "$LAN_MODE_DEFAULT")
+    if [ -z "$arg" ]; then
+        if [[ "$UI_CONTEXT" == "vicinae" ]]; then
+            arg=$(printf "auto\non\noff\n" | vm_pick -n "VPN" -p "LAN Block Mode (current: $current)" -s "LAN blocking") || {
+                cancelled
+                return
+            }
+        else
+            arg="toggle"
+        fi
+    fi
+    case "$arg" in
+    on | off | auto)
+        set_setting "lan_mode" "$arg"
+        ;;
+    toggle)
+        case "$current" in
+        auto) set_setting "lan_mode" "on" ;;
+        on) set_setting "lan_mode" "off" ;;
+        *) set_setting "lan_mode" "auto" ;;
+        esac
+        ;;
+    *)
+        show_output "LAN Mode Error" "Invalid option '$arg'. Use: on, off, auto, or toggle"
+        return 1
+        ;;
+    esac
+    local updated
+    updated=$(get_setting "lan_mode" "$LAN_MODE_DEFAULT")
+    sync_firewall_rules
+    refresh_bar
+    show_output "LAN Isolation Updated" "LAN block mode is now: $updated"
+}
+cmd_doctor() {
+    echo "Running WireGuard profile checks in: $WG_DIR"
+    echo "---------------------------------------------------"
+    if ! command -v nft >/dev/null 2>&1; then
+        echo "[WARN] 'nft' (nftables) not found. Killswitch and LAN block require nftables."
+    fi
+    if [ ! -d "$WG_DIR" ]; then
+        echo "[FAIL] Directory does not exist: $WG_DIR"
+        return 1
+    fi
+    shopt -s nullglob
+    local files=("$WG_DIR"/*.conf)
+    shopt -u nullglob
+    if [ ${#files[@]} -eq 0 ]; then
+        echo "[WARN] No .conf files found."
+        return 0
+    fi
+    local issues=0
+    for f in "${files[@]}"; do
+        local base iface len perms
+        base=$(basename "$f")
+        iface=$(basename "$f" .conf)
+        len=${#iface}
+        perms=$(stat -c "%a" "$f")
+        if [ "$len" -gt 15 ]; then
+            echo "[INFO] $base -> $len chars (will auto-alias via $RUNTIME_DIR)"
+        fi
+        if [ "$perms" != "600" ] && [ "$perms" != "400" ]; then
+            echo "[WARN] $base -> Permissions are $perms (recommended: 600)"
+            ((issues++))
+        fi
+    done
+    if [ "$issues" -eq 0 ]; then
+        echo "[OK] All ${#files[@]} profiles are ready to use."
+    else
+        echo "Found $issues permission warning(s)."
+    fi
+}
+
+# ==============================================================================
+# ENTRYPOINT
+# ==============================================================================
+# ------------------------------------------------------------------- main ---
+MENU=0
+args=()
+for a in "$@"; do
+    case $a in
+    -d | --dmenu) MENU=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+if ((MENU)); then
+    UI_CONTEXT="vicinae"
+    screen_main() {
+        local choice active city state
+        active=$(get_active_iface) # (the first item: where it's connected, ENTER: the details)
+        if [ -n "$active" ]; then
+            IFS='-' read -r _ city _ <<<"$(basename "$(find_orig_conf_by_iface "$active")" .conf)"
+            state="● ${city:-$active}"
+        else
+            state="○ Not connected"
+        fi
+        choice=$(printf "%s\nup\ndown\nkillswitch\nlan\n" "$state" | vm_pick -n "VPN" -p "WireGuard VPN" -s "VPN") || return "$VM_BACK"
+        case "$choice" in
+        "$state") cmd_status ;;
+        up) vm_go cmd_up ;;
+        down) cmd_down ;;
+        killswitch) vm_go cmd_killswitch ;;
+        lan) vm_go cmd_lan ;;
+        *) return "$VM_STAY" ;;
+        esac
+    }
+    vm_nav screen_main
+    exit 0
+fi
+
+case "${1:-status}" in
+status)
+    UI_CONTEXT="cli"
+    cmd_status
+    ;;
+up)
+    UI_CONTEXT="cli"
+    cmd_up
+    ;;
+down)
+    UI_CONTEXT="cli"
+    cmd_down
+    ;;
+killswitch)
+    UI_CONTEXT="cli"
+    cmd_killswitch "${2:-}"
+    ;;
+lan)
+    UI_CONTEXT="cli"
+    cmd_lan "${2:-}"
+    ;;
+doctor)
+    cmd_doctor
+    ;;
+help) usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

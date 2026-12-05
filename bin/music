@@ -1,0 +1,1304 @@
+#!/usr/bin/env python3
+"""music — look after the beets music library: checks, maintenance, audits.
+
+The library folder and database come from beets' config (directory:,
+library:), so moving the library only means changing beets' config.
+Anything that changes files shows every change first and only goes ahead
+after two confirmations (y/N, then typing the command's name), like
+`dotfiles` and `playlist`.
+"""
+import atexit
+import concurrent.futures
+import csv
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+USERSCRIPTS = Path(__file__).resolve().parent.parent
+DATA = USERSCRIPTS / "data"
+BEETS_DIR = Path(os.environ.get("BEETSDIR", Path.home() / ".config/beets"))
+PLAYCOUNTS = Path(os.environ.get("PLAYCOUNTS", Path.home() / ".config/mpv/playcounts.tsv"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "music"
+APPLE_CSV = DATA / "apple-music.csv"
+PLAYLIST_DIR = Path(os.environ.get("PLAYLIST_DIR", Path.home() / "Media/Audio/Playlists"))
+
+EXCLUDE_TOP = {"Collections"}  # top-level folders update/tidy leave alone
+AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".opus", ".ogg", ".wav", ".wma", ".wv", ".alac", ".aiff"}
+MAX_SANE_BITRATE = 20_000_000
+LOSSLESS = {"FLAC", "ALAC", "WAV", "AIFF", "APE", "WAVPACK", "WV"}
+JELLYFIN_JUNK = re.compile(r"(?i)^(.*\.nfo|backdrop.*\.jpg|logo\.png|banner\.jpg)$")
+JPN = re.compile("[぀-ゟ゠-ヿ一-鿿ｦ-ﾟ]")
+# Lyrics count as Japanese only with kana: kanji alone is just as likely
+# Chinese, which must not be turned into Japanese readings
+KANA = re.compile("[぀-ゟ゠-ヿｦ-ﾟ]")
+MULTI_SEP = "\\␀"  # how beets stores multi-value fields (genres, artists)
+USER_AGENT = "music-userscript/1.0"
+
+TTY = sys.stdout.isatty()
+RED, GRN, YEL, CYN, BLD, DIM, RST = (
+    ("\033[31m", "\033[32m", "\033[33m", "\033[36m", "\033[1m", "\033[2m", "\033[0m") if TTY else ("",) * 7
+)
+
+
+def die(msg):
+    print(f"music: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def tilde(p):
+    s = str(p)
+    home = str(Path.home())
+    return "~" + s[len(home):] if s.startswith(home) else s
+
+
+def stamp():
+    return dt.datetime.now().strftime("%Y-%m-%d_%H%M")
+
+
+# ------------------------------------------------------------- confirmation ---
+def ask(prompt):
+    """One answer, or None on EOF / without a terminal (counts as "no")."""
+    sys.stdout.flush()
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    if not sys.stdin.isatty() and os.environ.get("MUSIC_IN_TEST") != "1":
+        sys.stderr.write('\nNo interactive terminal; treating the answer as "no".\n')
+        return None
+    line = sys.stdin.readline()
+    if not line:
+        sys.stderr.write("\n")
+        return None
+    return line.rstrip("\n")
+
+
+def confirm(action, summary):
+    """y/N, then the action's name typed out (same as dotfiles/playlist)."""
+    if (ask(f"Review the preview above. Proceed with {action} ({summary})? [y/N]: ") or "").lower() != "y":
+        return False
+    return ask(f"FINAL WARNING: Type '{action}' to write the changes: ") == action
+
+
+def line(tag, text, color=""):
+    print(f"  {color}{tag:<10}{RST} {text}")
+
+
+def header(text):
+    print(f"\n{BLD}{text}{RST}")
+
+
+# ------------------------------------------------------------------- beets ---
+def beets_config():
+    """(music directory, database, config file) exactly as beets sees them:
+    asks beets' own Python, so BEETSDIR, include: files etc. all count. Falls
+    back to reading config.yaml when beets isn't installed."""
+    beet = shutil.which("beet") or str(Path.home() / ".local/bin/beet")
+    if os.access(beet, os.X_OK):
+        first = Path(beet).read_text(errors="replace").splitlines()[0]
+        py = first[2:].split()[0] if first.startswith("#!") else ""
+        try:
+            out = subprocess.run([py, "-E", "-c", "from beets import config; config.read(); "
+                                  "print(config['directory'].as_filename()); print(config['library'].as_filename()); "
+                                  "print(config.user_config_path())"],
+                                 capture_output=True, text=True, timeout=30).stdout.splitlines()
+            if len(out) == 3:
+                return Path(out[0]), Path(out[1]), Path(out[2])
+        except (OSError, subprocess.SubprocessError):
+            pass
+    directory = library = None
+    cfg = BEETS_DIR / "config.yaml"
+    if cfg.is_file():
+        for raw in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^(directory|library):\s*(.+?)\s*(?:#.*)?$", raw)
+            if m:
+                val = m.group(2).strip("'\"")
+                if m.group(1) == "directory":
+                    directory = val
+                else:
+                    library = val
+    directory = Path(os.path.expanduser(directory or "~/Music"))
+    library = Path(os.path.expanduser(library or BEETS_DIR / "library.db"))
+    if not library.is_absolute():
+        library = BEETS_DIR / library
+    return directory, library, cfg
+
+
+MUSIC_DIR, BEETS_DB, BEETS_CONFIG = beets_config()
+
+
+def need_library():
+    if not MUSIC_DIR.is_dir() or not any(MUSIC_DIR.iterdir()):
+        die(f"the music library isn't available at {tilde(MUSIC_DIR)}\n"
+            f"  That path is beets' directory: setting, from {tilde(BEETS_CONFIG)}.\n"
+            "  Is it mounted? If the library lives elsewhere on this machine, change directory: there.")
+
+
+def db():
+    if not BEETS_DB.is_file():
+        die(f"beets database not found: {tilde(BEETS_DB)}")
+    con = sqlite3.connect(f"file:{BEETS_DB}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def item_path(raw):
+    p = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    return p if p.startswith("/") else str(MUSIC_DIR / p)
+
+
+def multi(val):
+    return [v.strip() for v in re.split(r"\\␀|;", val or "") if v.strip()]
+
+
+def beet_bin():
+    b = shutil.which("beet") or str(Path.home() / ".local/bin/beet")
+    if not os.access(b, os.X_OK):
+        die("beets isn't installed. Install it with:\n"
+            '  pipx install "beets[chroma,fetchart,embedart,lyrics]" && pipx inject beets pylast pykakasi')
+    return b
+
+
+def beets_python():
+    """The Python beets runs in (it has beets and pykakasi)."""
+    first = Path(beet_bin()).read_text(errors="replace").splitlines()[0]
+    return first[2:].split()[0] if first.startswith("#!") else sys.executable
+
+
+def beet(*args, check=False):
+    return subprocess.run([beet_bin(), *args], check=check)
+
+
+# ------------------------------------------------------------------ checks ---
+def fmt_item(r):
+    return f"{r['artist']} - {r['album']} - {r['title']}"
+
+
+def check_stats(con):
+    # bitrates above 20 Mbps are broken tags (seen on ALAC files); leave them
+    # out of the size and average rather than let them inflate both
+    r = con.execute(f"""SELECT COUNT(*) n, SUM(length) secs,
+                       SUM(CASE WHEN bitrate <= {MAX_SANE_BITRATE} THEN bitrate * length / 8 END) bytes,
+                       COUNT(DISTINCT artist) artists, COUNT(DISTINCT album_id) albums,
+                       AVG(CASE WHEN bitrate <= {MAX_SANE_BITRATE} THEN bitrate END) br,
+                       SUM(bitrate > {MAX_SANE_BITRATE}) bad FROM items""").fetchone()
+    secs = int(r["secs"] or 0)
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    print(f"Tracks:      {r['n']:,}")
+    print(f"Albums:      {r['albums']:,}")
+    print(f"Artists:     {r['artists']:,}")
+    print(f"Total time:  {d} days, {h} hours, {rem // 60} minutes")
+    print(f"Size:        ~{(r['bytes'] or 0) / 1e9:,.1f} GB (estimated from bitrate × length, like beet stats)")
+    print(f"Bitrate:     {int((r['br'] or 0) / 1000)} kbps average")
+    if r["bad"]:
+        print(f"{YEL}Note:{RST}        {r['bad']} tracks have impossible bitrates (over 20 Mbps) in the database\n"
+              f"             and are left out of size and bitrate; re-read them with: beet update bitrate:20000000..")
+    formats = ", ".join(f"{f['format']} {f['n']:,}" for f in con.execute(
+        "SELECT format, COUNT(*) n FROM items GROUP BY format ORDER BY n DESC"))
+    print(f"Formats:     {formats}")
+
+
+def check_no_lyrics(con):
+    return [fmt_item(r) for r in con.execute(
+        "SELECT artist, album, title FROM items WHERE COALESCE(lyrics, '') = '' ORDER BY artist, album, track")]
+
+
+SYNCED = re.compile(r"\[\d{1,2}:\d{2}")
+
+
+def check_synced_lyrics(con):
+    n = sum(1 for r in con.execute("SELECT lyrics FROM items WHERE COALESCE(lyrics,'') != ''") if SYNCED.search(r[0]))
+    print(f"{n:,} tracks have synced (timed) lyrics")
+
+
+def check_plain_lyrics(con):
+    n = sum(1 for r in con.execute("SELECT lyrics FROM items WHERE COALESCE(lyrics,'') != ''")
+            if r[0].strip() and not SYNCED.search(r[0]))
+    print(f"{n:,} tracks have plain (untimed) lyrics")
+
+
+def check_japanese_lyrics(con):
+    return [item_path(r["path"]) for r in con.execute("SELECT path, lyrics FROM items ORDER BY path")
+            if r["lyrics"] and KANA.search(r["lyrics"])]
+
+
+def check_japanese_tags(con):
+    artists, albums, tracks = set(), set(), []
+    for r in con.execute("SELECT artist, albumartist, album, title, track FROM items"):
+        if JPN.search(r["artist"] or "") or JPN.search(r["albumartist"] or ""):
+            artists.add(f"{r['albumartist']} / {r['artist']}")
+        if JPN.search(r["album"] or ""):
+            albums.add(f"{r['albumartist']} — {r['album']}")
+        if JPN.search(r["title"] or ""):
+            tracks.append(f"{r['artist']} — {r['album']} — {r['track']:02d} {r['title']}")
+    for name, group in (("Artists", artists), ("Albums", albums), ("Tracks", tracks)):
+        print(f"=== {name} in Japanese script ({len(group)}) ===")
+        for g in sorted(group):
+            print("  " + g)
+
+
+def album_rows(con, where):
+    return [f"{r['albumartist']} — {r['album']}" for r in con.execute(
+        f"SELECT albumartist, album FROM albums WHERE {where} ORDER BY albumartist, album")]
+
+
+def check_no_mbid(con):
+    return album_rows(con, "COALESCE(mb_albumid, '') = ''")
+
+
+FEAT = re.compile(r"(?i)\b(feat|ft|featuring|vs)\b")        # in an artist
+FEAT_TITLE = re.compile(r"(?i)\b(feat|ft|featuring)\b\.?")  # in a title ("vs" is usually the song's name)
+EXTRAS = re.compile(r"(?i)[\(\[]\s*(prod\.?|produced|explicit|clean|dirty|radio edit)\b[^\)\]]*[\)\]]")
+
+
+def check_feat(con):
+    out = []
+    for r in con.execute("SELECT artist, album, title FROM items ORDER BY artist, album, track"):
+        where = [f for f, rx in (("artist", FEAT), ("title", FEAT_TITLE)) if rx.search(r[f] or "")]
+        if where:
+            out.append(f"{r['artist']} — {r['album']} — {r['title']}  ({' + '.join(where)})")
+    return out
+
+
+def check_title_extras(con):
+    return [f"{r['artist']} — {r['album']} — {r['title']}" for r in con.execute(
+        "SELECT artist, album, title FROM items ORDER BY artist, album, track") if EXTRAS.search(r["title"] or "")]
+
+
+def check_no_art(con):
+    return album_rows(con, "COALESCE(artpath, '') = ''")
+
+
+def check_genres(con):
+    counts = {}
+    for r in con.execute("SELECT genres FROM albums"):
+        for g in multi(r["genres"]):
+            counts[g] = counts.get(g, 0) + 1
+    return [f"{n:6d} {g}" for g, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
+
+
+def check_no_genre(con):
+    return album_rows(con, "COALESCE(genres, '') = ''")
+
+
+def check_no_year(con):
+    return [f"{r['albumartist']} — {r['album']}" + (f"  (year {r['year']})" if r["year"] else "")
+            for r in con.execute("SELECT albumartist, album, year FROM albums WHERE COALESCE(year, 0) < 1900 "
+                                 "ORDER BY albumartist, album")]
+
+
+def check_no_albumartist(con):
+    return [r["album"] for r in con.execute(
+        "SELECT album FROM albums WHERE COALESCE(albumartist, '') = '' ORDER BY album")]
+
+
+def check_lossy(con):
+    return [f"{r['format']} ({int((r['bitrate'] or 0) / 1000)} kbps) — {item_path(r['path'])}"
+            for r in con.execute("SELECT format, bitrate, path FROM items ORDER BY path")
+            if (r["format"] or "").upper() not in LOSSLESS]
+
+
+def check_low_bitrate(con):
+    return [f"{int((r['bitrate'] or 0) / 1000)} kbps — {item_path(r['path'])}"
+            for r in con.execute("SELECT bitrate, path FROM items WHERE bitrate < 256000 ORDER BY bitrate, path")]
+
+
+def check_gone(con):
+    need_library()
+    gone, emptied, total = find_gone()
+    if gone_too_many(gone, total):
+        return None
+    show_gone(gone)
+    print(f"{len(gone)} tracks are in the database but not on disk"
+          f"{f' ({len(emptied)} whole albums)' if emptied else ''}. "
+          "`music update` offers to remove them from the database.")
+    return None
+
+
+def check_decades(con):
+    for r in con.execute("""SELECT (year / 10) * 10 AS decade, COUNT(*) n FROM albums
+                            WHERE year > 0 GROUP BY decade ORDER BY decade"""):
+        print(f"{r['decade']}s  {r['n']:5d} albums")
+
+
+CHECKS = {
+    "stats": (check_stats, "totals: tracks, albums, artists, time, size, bitrate, formats"),
+    "no-lyrics": (check_no_lyrics, "tracks without lyrics"),
+    "synced-lyrics": (check_synced_lyrics, "how many tracks have timed (karaoke) lyrics"),
+    "plain-lyrics": (check_plain_lyrics, "how many tracks have untimed lyrics"),
+    "japanese-lyrics": (check_japanese_lyrics, "tracks whose lyrics are still in Japanese script (kana)"),
+    "japanese-tags": (check_japanese_tags, "artists, albums and titles still in Japanese script"),
+    "no-mbid": (check_no_mbid, "albums without a MusicBrainz ID"),
+    "feat": (check_feat, "featured artists written into the artist or title (feat./ft./vs) instead of Jellyfin's ';' list"),
+    "title-extras": (check_title_extras, "titles with (Produced By …), (Explicit), (Clean), (Radio Edit) and similar"),
+    "no-art": (check_no_art, "albums without a cover art file"),
+    "genres": (check_genres, "every genre, with its number of albums"),
+    "no-genre": (check_no_genre, "albums without a genre"),
+    "no-year": (check_no_year, "albums without a year, or with an impossible one (before 1900)"),
+    "no-albumartist": (check_no_albumartist, "albums without an album artist"),
+    "lossy": (check_lossy, "tracks in a lossy format (not FLAC/ALAC/WAV…)"),
+    "low-bitrate": (check_low_bitrate, "tracks under 256 kbps"),
+    "decades": (check_decades, "albums per decade"),
+    "gone": (check_gone, "tracks in the database whose files were deleted from disk"),
+}
+
+
+SLOW_CHECKS = {"gone"}
+
+
+def check_usage():
+    print("music check — read-only checks of the beets library\n")
+    print("Usage: music check NAME… | all\n")
+    w = max(map(len, CHECKS))
+    for name, (_, desc) in CHECKS.items():
+        print(f"  {name:<{w}}  {desc}")
+    print(f"  {'all':<{w}}  every check above except {', '.join(sorted(SLOW_CHECKS))} (it reads the disk; slow over sshfs)")
+    print(f"\nReads {tilde(BEETS_DB)} (no changes; beets doesn't need to be running).")
+
+
+def cmd_check(args):
+    if not args or args[0] in ("-h", "--help", "help"):
+        check_usage()
+        return
+    names = [n for n in CHECKS if n not in SLOW_CHECKS] if args == ["all"] else args
+    for n in names:
+        if n not in CHECKS:
+            print(f"music: no check called '{n}'\n", file=sys.stderr)
+            check_usage()
+            sys.exit(1)
+    con = db()
+    for n in names:
+        if len(names) > 1:
+            header(f"── {n}: {CHECKS[n][1]}")
+        out = CHECKS[n][0](con)
+        if out is not None:
+            for o in out:
+                print(o)
+            print(f"{DIM}({len(out)}){RST}" if out else "none")
+
+
+# ----------------------------------------------------------------- missing ---
+def normalize(text):
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
+    text = re.sub(r"[’‘`´]", "'", text)
+    text = re.sub(r"[“”]", '"', text)
+    text = re.sub(r"[‐‑‒–—―]", "-", text)
+    text = re.sub(r"[^\w\s&$]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def strip_feat(text):
+    return re.sub(r"[\(\[\{]?\b(feat|ft|with)\.?\b.*", "", text, flags=re.IGNORECASE).strip()
+
+
+def split_artists(s):
+    return [a.strip() for a in re.split(r"\s*(?:;|&|,|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*", s, flags=re.IGNORECASE) if a.strip()]
+
+
+def ffprobe_tags(path, entries="format_tags=artist,title:stream_tags=artist,title"):
+    try:
+        res = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json", "-show_entries", entries, path],
+                             capture_output=True, text=True, timeout=15)
+        data = json.loads(res.stdout or "{}")
+    except Exception:
+        return {}
+    tags = {}
+    for s in data.get("streams", []):
+        tags.update({k.lower(): v for k, v in (s.get("tags") or {}).items()})
+    tags.update({k.lower(): v for k, v in (data.get("format", {}).get("tags") or {}).items()})
+    return tags
+
+
+def audio_files(root):
+    for dirpath, dirs, files in os.walk(root):
+        if Path(dirpath) == root:
+            dirs[:] = [d for d in dirs if d not in EXCLUDE_TOP]
+        for f in files:
+            if not f.startswith("._") and os.path.splitext(f)[1].lower() in AUDIO_EXTS:
+                yield os.path.join(dirpath, f)
+
+
+def progress(done, total, label):
+    if sys.stderr.isatty():
+        pct = done * 100 // max(total, 1)
+        sys.stderr.write(f"\r\033[K{label}: {done:,}/{total:,} ({pct}%)")
+        sys.stderr.flush()
+
+
+def cmd_missing(args):
+    scan, csv_path = False, APPLE_CSV
+    for a in args:
+        if a == "--scan":
+            scan = True
+        elif a in ("-h", "--help"):
+            print("Usage: music missing [--scan] [CSV]\n\n"
+                  "  Compares an Apple Music library export with your library and writes the\n"
+                  "  artists and songs you don't have to a new, timestamped report in\n"
+                  f"  {tilde(DATA)} (earlier reports are kept).\n\n"
+                  f"  CSV      default: {tilde(APPLE_CSV)}\n"
+                  "  --scan   read tags from every audio file (slow) instead of the beets database;\n"
+                  "           use it to include folders beets hasn't imported")
+            return
+        else:
+            csv_path = Path(a)
+    if not csv_path.is_file():
+        die(f"CSV not found: {csv_path}")
+
+    local_artists, local_songs = set(), set()
+
+    def add(artist, title):
+        na, nt, ntf = normalize(artist), normalize(title), normalize(strip_feat(title))
+        if na:
+            local_artists.add(na)
+            local_artists.update(filter(None, (normalize(s) for s in split_artists(artist))))
+            if nt:
+                local_songs.add((na, nt))
+            if ntf:
+                local_songs.add((na, ntf))
+
+    if scan:
+        need_library()
+        files = list(audio_files(MUSIC_DIR))
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            for i, tags in enumerate(ex.map(ffprobe_tags, files), 1):
+                add(tags.get("artist", "").strip(), tags.get("title", "").strip())
+                if i % 50 == 0 or i == len(files):
+                    progress(i, len(files), "Reading tags")
+        sys.stderr.write("\n")
+    else:
+        for r in db().execute("SELECT artist, albumartist, artists, title FROM items"):
+            add(r["artist"] or "", r["title"] or "")
+            for a in [r["albumartist"] or ""] + multi(r["artists"]):
+                if normalize(a):
+                    local_artists.add(normalize(a))
+
+    missing_artists, missing_songs, rows = {}, {}, 0
+    with open(csv_path, encoding="utf-8-sig", errors="replace", newline="") as f:
+        for row in csv.DictReader(f):
+            rows += 1
+            title, artist = (row.get("Track name") or "").strip(), (row.get("Artist name") or "").strip()
+            if not title and not artist:
+                continue
+            na, nt, ntf = normalize(artist), normalize(title), normalize(strip_feat(title))
+            subs = split_artists(artist)
+            pa = normalize(subs[0]) if subs else ""
+            if na and na not in local_artists and not (pa and pa in local_artists):
+                missing_artists.setdefault(na, artist)
+            if not any(k in local_songs for k in ((na, nt), (na, ntf), (pa, nt), (pa, ntf))):
+                missing_songs.setdefault((na, ntf or nt), (artist, title))
+
+    DATA.mkdir(parents=True, exist_ok=True)
+    previous = sorted(DATA.glob("*_missing_music.txt"))
+    out = DATA / f"{stamp()}_missing_music.txt"
+    with open(out, "w", encoding="utf-8") as o:
+        o.write("=" * 60 + f"\nARTISTS NOT IN MUSIC DIRECTORY ({len(missing_artists)})\n" + "=" * 60 + "\n")
+        for a in sorted(missing_artists.values(), key=str.lower):
+            o.write(a + "\n")
+        o.write("\n" + "=" * 60 + f"\nSONGS NOT IN MUSIC DIRECTORY ({len(missing_songs)})\n" + "=" * 60 + "\n")
+        for a, t in sorted(missing_songs.values(), key=lambda x: (x[0].lower(), x[1].lower())):
+            o.write(f"{a} - {t}\n" if a else f"{t}\n")
+    print(f"Checked {rows:,} rows of {csv_path.name} against "
+          f"{'the files' if scan else 'the beets database'}.")
+    print(f"Missing: {len(missing_artists)} artists, {len(missing_songs)} songs")
+    if previous:
+        m = re.findall(r"\((\d+)\)", previous[-1].read_text(encoding="utf-8", errors="replace"))
+        if len(m) >= 2:
+            print(f"Last report ({previous[-1].name[:15]}): {m[0]} artists, {m[1]} songs")
+    print(f"✓ Report: {tilde(out)}")
+
+
+# ---------------------------------------------------------------- censored ---
+CLEAN_TEXT = re.compile(r"(\bclean\b|\bradio\s*edit\b|\bamended\b|\bedited\s*version\b|\bclean\s*version\b|\bcensored\b)", re.I)
+MASKED = re.compile(r"\b([fFsSbBnNdDaAcCpP][\*\#\@\$]{2,}[a-zA-Z\*\#\@\$]*|\[censored\]|\[bleep\]|\[edited\])\b", re.I)
+
+
+def censor_gaps(path):
+    """Brief mid-song mutes (0.15–1.25s), ignoring the first 10s and last 15s."""
+    try:
+        err = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-af",
+                              "silencedetect=noise=-45dB:d=0.15", "-f", "null", "-"],
+                             capture_output=True, text=True, timeout=60).stderr
+    except Exception:
+        return 0
+    starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", err)]
+    durs = [float(x) for x in re.findall(r"silence_duration:\s*([0-9.]+)", err)]
+    m = re.search(r"Duration:\s*(\d+):(\d+):([0-9.]+)", err)
+    total = (float(m[1]) * 3600 + float(m[2]) * 60 + float(m[3])) if m else 0.0
+    return sum(1 for s, d in zip(starts, durs) if s > 10 and (not total or s < total - 15) and 0.15 <= d <= 1.25)
+
+
+def analyze(path, deep):
+    try:
+        res = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path],
+                             capture_output=True, text=True, timeout=15)
+        probe = json.loads(res.stdout or "{}")
+    except Exception:
+        return None
+    fmt = probe.get("format")
+    if not fmt:
+        return None
+    raw = dict(fmt.get("tags") or {})
+    for s in probe.get("streams", []):
+        for k, v in (s.get("tags") or {}).items():
+            raw.setdefault(k, v)
+    tags = {k.lower(): str(v) for k, v in raw.items()}
+    p = Path(path)
+    score, reasons = 0, []
+    advisory = tags.get("itunesadvisory", tags.get("rtng", "")).strip()
+    if advisory == "1" and not CLEAN_TEXT.search(p.name):
+        return None  # tagged explicit by the store
+    if advisory == "2":
+        score += 100
+        reasons.append("ITUNESADVISORY=2 (tagged clean)")
+    title, album = tags.get("title", ""), tags.get("album", "")
+    if CLEAN_TEXT.search(p.name) or CLEAN_TEXT.search(title):
+        score += 90
+        reasons.append(f"clean keyword in file name/title ('{title or p.name}')")
+    elif CLEAN_TEXT.search(album) or CLEAN_TEXT.search(p.parent.name):
+        score += 80
+        reasons.append(f"clean keyword in album/folder ('{album or p.parent.name}')")
+    lyrics = next((v for k, v in tags.items() if k in {"lyrics", "unsyncedlyrics", "uslt", "lyrics-eng", "©lyr"} and v), "")
+    hits = MASKED.findall(lyrics) if lyrics else []
+    if hits:
+        score += 85
+        reasons.append(f"masked words in lyrics ({', '.join(sorted(set(hits))[:3])})")
+    exp, dur = tags.get("length", ""), float(fmt.get("duration", 0) or 0)
+    if exp.isdigit() and dur > 0:
+        e = float(exp) / (1000 if float(exp) > 10000 else 1)
+        if e - dur > 4:
+            score += 50
+            reasons.append(f"{e - dur:.1f}s shorter than its tagged length (radio edit?)")
+    if score == 0:
+        return None
+    if deep and score >= 50:
+        gaps = censor_gaps(path)
+        if gaps >= 2:
+            score += 40
+            reasons.append(f"{gaps} short mid-song mutes")
+    if score < 70:
+        return None
+    return (score, tags.get("artist", "Unknown"), album or p.parent.name, title or p.stem, "; ".join(reasons), path)
+
+
+def cmd_censored(args):
+    deep = "--deep" in args
+    if any(a in ("-h", "--help") for a in args) or any(a not in ("--deep",) for a in args):
+        print("Usage: music censored [--deep]\n\n"
+              "  Finds likely clean / censored / radio-edit versions (store tags, 'clean' in\n"
+              "  names, masked words in lyrics, shorter than tagged) and writes a timestamped\n"
+              f"  TSV report to {tilde(DATA)}.\n\n"
+              "  --deep   also listen to suspects for short mid-song mutes (slow)")
+        return
+    need_library()
+    files = list(audio_files(MUSIC_DIR))
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 8) as ex:
+        futs = [ex.submit(analyze, f, deep) for f in files]
+        for i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
+            r = fut.result()
+            if r:
+                found.append(r)
+            if i % 100 == 0 or i == len(files):
+                progress(i, len(files), f"Checking tracks (flagged {len(found)})")
+    sys.stderr.write("\n")
+    found.sort(key=lambda r: (-r[0], r[1], r[2], r[5]))
+    DATA.mkdir(parents=True, exist_ok=True)
+    out = DATA / f"{stamp()}_censored.tsv"
+    with open(out, "w", encoding="utf-8") as o:
+        o.write("Confidence\tArtist\tAlbum\tTitle\tReasons\tPath\n")
+        for r in found:
+            o.write("\t".join(map(str, r)) + "\n")
+    for r in found[:15]:
+        print(f"  {r[0]:3d}  {r[1]} — {r[3]}  {DIM}({r[4]}){RST}")
+    if len(found) > 15:
+        print(f"  … and {len(found) - 15} more")
+    print(f"Found {len(found)} likely clean versions in {len(files):,} tracks.")
+    print(f"✓ Report: {tilde(out)}   (view: column -t -s $'\\t' FILE | less -S)")
+
+
+# ------------------------------------------------------------------- plays ---
+def rockbox_rel(raw):
+    p = re.sub(r"^/<[^>]+>/", "", raw.strip().replace("\\", "/"))  # /<microSD1>/ …
+    m = re.search(r"(?i)(?:^|/)(?:media/audio/)?music/(.+)$", p)
+    return m.group(1) if m else p.lstrip("/")
+
+
+def cmd_plays(args):
+    if not args or args[0] in ("-h", "--help") or len(args) > 1:
+        print("Usage: music plays PLAYBACK.LOG\n\n"
+              "  Adds a Rockbox playback.log to mpv's play counts\n"
+              f"  ({tilde(PLAYCOUNTS)}), which `playlist smart` uses for smart-top.\n"
+              "  A play counts when at least half the track (at most 4 min, at least 15s)\n"
+              "  was heard, the same rule as mpv's playcount.lua. Plays already imported\n"
+              "  from an earlier copy of the log are recognised and skipped.")
+        return
+    log = Path(args[0])
+    if not log.is_file():
+        die(f"not found: {log}")
+    counts, order = {}, []
+    if PLAYCOUNTS.is_file():
+        for raw in PLAYCOUNTS.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = raw.split("\t", 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                counts[parts[2]] = [int(parts[0]), int(parts[1])]
+                order.append(parts[2])
+    seen_file = STATE / "imported-plays"
+    seen = set(seen_file.read_text().split()) if seen_file.is_file() else set()
+
+    adds, new_keys, short, dup = {}, [], 0, 0
+    for raw in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw or raw.startswith("#"):
+            continue
+        parts = raw.split(":", 3)  # timestamp:elapsed_ms:total_ms:path
+        if len(parts) != 4 or not all(x.isdigit() for x in parts[:3]):
+            continue
+        ts, elapsed, total = map(int, parts[:3])
+        if total > 0 and elapsed < max(15_000, min(total * 0.5, 240_000)):
+            short += 1
+            continue
+        key = hashlib.sha1(raw.encode()).hexdigest()[:16]
+        if key in seen or key in new_keys:
+            dup += 1
+            continue
+        rel = rockbox_rel(parts[3])
+        if not rel:
+            continue
+        a = adds.setdefault(rel, [0, 0])
+        a[0] += 1
+        a[1] = max(a[1], ts)
+        new_keys.append(key)
+
+    header(f"Plays from {log.name} → {tilde(PLAYCOUNTS)}")
+    for rel, (n, _) in sorted(adds.items(), key=lambda kv: (-kv[1][0], kv[0])):
+        if rel in counts:
+            line("[MODIFY]", f"+{n}  ({counts[rel][0]} → {counts[rel][0] + n})  {rel}", YEL)
+        else:
+            line("[NEW]", f"+{n}  {rel}", GRN)
+    if not adds:
+        print("  (no new plays)")
+    total = sum(n for n, _ in adds.values())
+    print(f"\nSummary: {total} plays of {len(adds)} tracks "
+          f"({sum(1 for r in adds if r not in counts)} new to the list); "
+          f"{short} short skips ignored, {dup} already imported.\n")
+    if not adds:
+        return
+    if not confirm("plays", f"{total} plays into {PLAYCOUNTS.name}"):
+        print("Aborted. No changes were made.")
+        return
+    for rel, (n, ts) in adds.items():
+        c = counts.setdefault(rel, [0, 0])
+        c[0] += n
+        c[1] = max(c[1], ts)
+    PLAYCOUNTS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PLAYCOUNTS.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as o:
+        for rel, (n, ts) in sorted(counts.items(), key=lambda kv: (-kv[1][0], kv[0])):
+            o.write(f"{n}\t{ts}\t{rel}\n")
+    os.replace(tmp, PLAYCOUNTS)
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(seen_file, "a") as o:
+        o.write("".join(k + "\n" for k in new_keys))
+    print(f"✓ Added {total} plays to {tilde(PLAYCOUNTS)}")
+
+
+# -------------------------------------------------------------------- tidy ---
+def cmd_tidy(args):
+    if args:
+        print("Usage: music tidy\n\n  Deletes the files Jellyfin leaves in the library (*.nfo, backdrop*.jpg,\n"
+              "  logo.png, banner.jpg), after showing each one and asking twice.")
+        return
+    need_library()
+    junk = []
+    for dirpath, dirs, files in os.walk(MUSIC_DIR):
+        junk += [os.path.join(dirpath, f) for f in files if JELLYFIN_JUNK.match(f)]
+    header(f"Jellyfin files in {tilde(MUSIC_DIR)}")
+    size = 0
+    for j in sorted(junk):
+        size += os.path.getsize(j)
+        line("[DELETE]", os.path.relpath(j, MUSIC_DIR), RED)
+    if not junk:
+        print("  (none)\nNothing to delete.")
+        return
+    print(f"\nSummary: {len(junk)} files, {size / 1e6:.1f} MB.\n")
+    if not confirm("tidy", f"delete {len(junk)} files"):
+        print("Aborted. No changes were made.")
+        return
+    for j in junk:
+        os.remove(j)
+    print(f"✓ Deleted {len(junk)} files")
+
+
+# ------------------------------------------------------------------ update ---
+# Runs in beets' own Python (it has beets + pykakasi). Modes:
+#   romaji-text: stdin JSON {"lines": [...]} → JSON {"out": [...]} (lyrics)
+#   romaji-plan: → JSON list of changes for Japanese tags/lyrics
+#   romaji-apply: stdin JSON plan → applies it, prints changed item ids
+BEETS_HELPER = r'''
+import json, os, re, subprocess, sys
+mode = sys.argv[1]
+JP = "[぀-ゟ゠-ヿ一-鿿ｦ-ﾟ]"
+jpn = re.compile(JP)
+kana = re.compile("[぀-ゟ゠-ヿｦ-ﾟ]")
+import pykakasi
+kks = pykakasi.kakasi()
+ALIASES = {"松田聖子": "Seiko Matsuda", "tomoko aran(亜蘭知子)": "Tomoko Aran", "松原みき": "Miki Matsubara"}
+
+def romaji_meta(text):
+    t = text.strip().replace("・", " ")
+    if t.lower() in ALIASES: return ALIASES[t.lower()]
+    if t in ALIASES: return ALIASES[t]
+    m = re.match(r"^([A-Za-z0-9\s\(\)\-'&/\.,!]+?)\s+" + JP + ".*$", t)
+    if m: return m.group(1).strip()
+    def repl(mm):
+        return " ".join(i["hepburn"].strip().capitalize() for i in kks.convert(mm.group(0)) if i["hepburn"].strip())
+    return re.sub(r"\s+", " ", re.sub(JP + "+", repl, t)).strip()
+
+def romaji_lyrics(text):
+    out = []
+    ts = re.compile(r"^((?:\[\d{1,2}:\d{2}(?:\.\d{1,3})?\])+)\s*(.*)$")
+    def conv(s):
+        c = " ".join(i["hepburn"] for i in kks.convert(s) if i["hepburn"].strip())
+        return re.sub(r"\s+([.,!?'’”\)\]\}])", r"\1", c)
+    for line in text.splitlines():
+        m = ts.match(line)
+        if m and m.group(2).strip() and jpn.search(m.group(2)):
+            out.append(f"{m.group(1)} {conv(m.group(2))}".strip())
+        elif not m and line.strip() and jpn.search(line):
+            out.append(conv(line))
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+if mode == "embed":
+    # stdin: [{"path", "lyrics", "original"}] → writes LYRICS (any format) and,
+    # for FLAC, LYRICS_ORIGINAL; prints {"path": "ok" | error}
+    from mediafile import MediaFile
+    res = {}
+    for e in json.load(sys.stdin):
+        try:
+            mf = MediaFile(e["path"]); mf.lyrics = e["lyrics"]; mf.save()
+            if e.get("original"):
+                subprocess.run(["metaflac", "--remove-tag=LYRICS_ORIGINAL", e["path"]], check=True)
+                subprocess.run(["metaflac", f"--set-tag=LYRICS_ORIGINAL={e['original']}", e["path"]], check=True)
+            res[e["path"]] = "ok"
+        except Exception as ex:
+            res[e["path"]] = str(ex)
+    print(json.dumps(res))
+    sys.exit()
+
+if mode == "romaji-text":
+    print(json.dumps({"out": [romaji_lyrics(t) for t in json.load(sys.stdin)["lines"]]}))
+    sys.exit()
+
+from beets import config, library
+config.read()
+lib = library.Library(os.path.expanduser(config["library"].as_filename()), os.path.expanduser(config["directory"].as_filename()))
+
+if mode == "remove-items":
+    # stdin: [item ids] → removes them from the database only (files untouched);
+    # albums left with no tracks are removed with them
+    n = 0
+    for i in json.load(sys.stdin):
+        item = lib.get_item(i)
+        if item:
+            item.remove(delete=False, with_album=True); n += 1
+    print(json.dumps({"removed": n}))
+    sys.exit()
+
+if mode == "romaji-plan":
+    plan = []
+    for a in lib.albums():
+        for f in ("albumartist", "album"):
+            v = getattr(a, f) or ""
+            if jpn.search(v): plan.append({"kind": "album", "id": a.id, "field": f, "old": v, "new": romaji_meta(v)})
+    for i in lib.items():
+        for f in ("artist", "albumartist", "album", "title"):
+            v = getattr(i, f) or ""
+            if jpn.search(v): plan.append({"kind": "item", "id": i.id, "field": f, "old": v, "new": romaji_meta(v)})
+        p = i.path.decode("utf-8", "replace")
+        if (i.lyrics or "") and kana.search(i.lyrics) and p.lower().endswith(".flac"):
+            plan.append({"kind": "lyrics", "id": i.id, "field": "lyrics", "old": i.lyrics, "new": romaji_lyrics(i.lyrics),
+                         "label": f"{i.artist} — {i.title}", "path": p})
+    print(json.dumps(plan))
+elif mode == "romaji-apply":
+    plan = json.load(sys.stdin)
+    moved = set()
+    for c in plan:
+        if c["kind"] == "album":
+            a = lib.get_album(c["id"]); setattr(a, c["field"], c["new"]); a.store()
+    for c in plan:
+        if c["kind"] == "item":
+            i = lib.get_item(c["id"]); setattr(i, c["field"], c["new"]); i.store(); i.write(); moved.add(i.id)
+    for c in plan:
+        if c["kind"] == "lyrics":
+            p = c["path"]
+            for tag, val in (("LYRICS_ORIGINAL", c["old"]), ("LYRICS", c["new"])):
+                subprocess.run(["metaflac", f"--remove-tag={tag}", p], check=True)
+                subprocess.run(["metaflac", f"--set-tag={tag}={val}", p], check=True)
+            i = lib.get_item(c["id"]); i.lyrics = c["new"]; i.store()
+    print(" ".join(str(x) for x in sorted(moved)))
+'''
+
+
+def run_helper(mode, payload=None):
+    res = subprocess.run([beets_python(), "-E", "-c", BEETS_HELPER, mode],
+                         input=json.dumps(payload) if payload is not None else None,
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        err = res.stderr.strip().splitlines()
+        if any("pykakasi" in e for e in err):
+            die("pykakasi isn't installed in beets' environment: pipx inject beets pykakasi")
+        die("beets helper failed:\n" + "\n".join(err[-8:]))
+    return json.loads(res.stdout) if mode != "romaji-apply" else res.stdout.strip()
+
+
+def scan_library():
+    """One walk of the library (minus Collections): {dir: [files]}."""
+    tree = {}
+    for dirpath, dirs, files in os.walk(MUSIC_DIR):
+        if Path(dirpath) == MUSIC_DIR:
+            dirs[:] = sorted(d for d in dirs if d not in EXCLUDE_TOP)
+        tree[dirpath] = [f for f in files if not f.startswith("._")]
+    return tree
+
+
+def rel(p):
+    return os.path.relpath(p, MUSIC_DIR)
+
+
+def read_text(p):
+    try:
+        return Path(p).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+GONE_LIMIT = 0.25  # refuse when more than this share of the library looks deleted
+
+
+def find_gone(tree=None):
+    """Database tracks whose file is no longer on disk:
+    (rows, album ids left with no tracks, total tracks)."""
+    con = db()
+    on_disk = {os.path.join(d, f) for d, files in (tree or {}).items() for f in files}
+    rows = con.execute("SELECT id, album_id, path, artist, title FROM items ORDER BY path").fetchall()
+    gone = [r for r in rows if item_path(r["path"]) not in on_disk and not os.path.exists(item_path(r["path"]))]
+    left = {}
+    for r in rows:
+        left[r["album_id"]] = left.get(r["album_id"], 0) + 1
+    for r in gone:
+        left[r["album_id"]] -= 1
+    emptied = {a for a, n in left.items() if a is not None and n == 0}
+    return gone, emptied, len(rows)
+
+
+def gone_too_many(gone, total):
+    if total and len(gone) > total * GONE_LIMIT:
+        print(f"{RED}{len(gone):,} of {total:,} tracks look deleted.{RST} That's more than "
+              f"{int(GONE_LIMIT * 100)}% of the library,\nso the mount at {tilde(MUSIC_DIR)} is probably "
+              "incomplete or disconnected. Nothing will be removed; check the mount and run again.")
+        return True
+    return False
+
+
+def show_gone(gone):
+    """[REMOVE] lines: one per vanished folder, one per vanished track otherwise."""
+    by_dir = {}
+    for r in gone:
+        by_dir.setdefault(os.path.dirname(item_path(r["path"])), []).append(r)
+    for d, rs in sorted(by_dir.items()):
+        if not os.path.isdir(d):
+            line("[REMOVE]", f"{rel(d)}/  (folder gone: {len(rs)} track{'s' if len(rs) > 1 else ''})", RED)
+        else:
+            for r in rs:
+                line("[REMOVE]", f"{rel(item_path(r['path']))}  (file gone)", RED)
+
+
+def playlist_hits(paths):
+    """{playlist: (kept lines, removed entries)} for playlists that list any of
+    PATHS (absolute track paths), resolving entries relative to the playlist."""
+    want = {os.path.normpath(p) for p in paths}
+    hits = {}
+    for pl in sorted(PLAYLIST_DIR.glob("*.m3u8")):
+        try:
+            lines = pl.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        kept, gone = [], []
+        for ln in lines:
+            e = ln.strip()
+            if e and not e.startswith("#") and os.path.normpath(e if e.startswith("/") else str(pl.parent / e)) in want:
+                gone.append(e)
+            else:
+                kept.append(ln)
+        if gone:
+            hits[pl] = (kept, gone)
+    return hits
+
+
+def stage_gone(tree):
+    """Tracks deleted from disk but still in the database: confirm, then
+    remove them from the database (and albums left empty)."""
+    gone, emptied, total = find_gone(tree)
+    if not gone:
+        return
+    header("Deleted from disk, still in the beets database")
+    if gone_too_many(gone, total):
+        return
+    show_gone(gone)
+    hits = playlist_hits(item_path(r["path"]) for r in gone)
+    if hits:
+        print(f"\n  …and from your playlists ({tilde(PLAYLIST_DIR)}):")
+        for pl, (_, entries) in hits.items():
+            print(f"  {pl.name}")
+            for e in entries:
+                line("  [REMOVE]", e, RED)
+    n_pl = sum(len(e) for _, e in hits.values())
+    print(f"\nSummary: {len(gone)} tracks to remove from the database"
+          f"{f' and {n_pl} lines from {len(hits)} playlists' if hits else ''}"
+          f"{f', and {len(emptied)} album{chr(115) if len(emptied) > 1 else chr(32)[:0]} left with no tracks' if emptied else ''}. "
+          "No music files are touched.\n")
+    print("Were these deleted on purpose? If not, restore them instead and answer no.")
+    if not confirm("remove", f"{len(gone)} tracks from the database" + (f", {n_pl} playlist lines" if hits else "")):
+        print("Skipped. The database still lists them.")
+        return
+    n = run_helper("remove-items", [r["id"] for r in gone])["removed"]
+    print(f"✓ Removed {n} tracks from the database")
+    for pl, (kept, _) in hits.items():
+        tmp = pl.with_name(f".{pl.name}.tmp")
+        tmp.write_text("".join(k + "\n" for k in kept), encoding="utf-8")
+        tmp.chmod(0o644)
+        os.replace(tmp, pl)
+    if hits:
+        print(f"✓ Removed {n_pl} lines from {len(hits)} playlists")
+
+
+def stage_lyric_files(tree):
+    """Loose .lrc/.txt lyrics: embed into their track (synced .lrc preferred),
+    then delete what was embedded, its duplicates and strays with no track."""
+    embeds, deletes, keeps = [], [], []  # embeds: (sidecar, track, text)
+    for d, files in tree.items():
+        tracks = {}
+        side = {}
+        for f in files:
+            base, ext = os.path.splitext(f)
+            if ext.lower() in AUDIO_EXTS:
+                tracks[base] = os.path.join(d, f)
+            elif ext.lower() in (".lrc", ".txt"):
+                side.setdefault(base, []).append(os.path.join(d, f))
+        for base, paths in side.items():
+            if base not in tracks:
+                deletes += [(p, "stray: no track with this name") for p in paths]
+                continue
+            # synced .lrc first, then .txt; the first with any text wins
+            paths.sort(key=lambda p: (not p.lower().endswith(".lrc"), p))
+            texts = [(p, read_text(p)) for p in paths]
+            chosen = next(((p, t) for p, t in texts if t), None)
+            for p, t in texts:
+                if chosen and p == chosen[0]:
+                    continue
+                deletes.append((p, "empty" if not t else f"duplicate of {os.path.basename(chosen[0])}"))
+            if chosen:
+                embeds.append((chosen[0], tracks[base], chosen[1]))
+
+    if not (embeds or deletes):
+        return
+    header("Loose lyrics files: embed, then remove")
+    for sc, track, text in embeds:
+        jp = KANA.search(text)
+        note = ""
+        if jp and track.lower().endswith(".flac"):
+            note = "  (romaji; original kept in LYRICS_ORIGINAL)"
+        elif jp:
+            note = "  (romaji; original file kept: only FLAC can hold both)"
+            keeps.append(sc)
+        line("[EMBED]", f"{rel(sc)} → {os.path.basename(track)}{note}", GRN)
+    for sc, _, _ in embeds:
+        if sc not in keeps:
+            line("[DELETE]", f"{rel(sc)}  (once embedded)", RED)
+    for p, why in deletes:
+        line("[DELETE]", f"{rel(p)}  ({why})", RED)
+    for k in keeps:
+        line("[KEEP]", rel(k), DIM)
+    n_del = len(embeds) - len(keeps) + len(deletes)
+    print(f"\nSummary: {len(embeds)} lyrics to embed, {n_del} files to delete.\n")
+    if not confirm("update", f"embed {len(embeds)}, delete {n_del}"):
+        print("Skipped. Nothing in this step was changed.")
+        return
+
+    jp_items = [(sc, t) for sc, track, t in embeds if KANA.search(t)]
+    romaji = dict(zip([sc for sc, _ in jp_items],
+                      run_helper("romaji-text", {"lines": [t for _, t in jp_items]})["out"])) if jp_items else {}
+    payload = [{"path": track, "lyrics": romaji.get(sc, text),
+                "original": text if sc in romaji and track.lower().endswith(".flac") else ""}
+               for sc, track, text in embeds]
+    result = run_helper("embed", payload)
+    done_dirs = set()
+    for sc, track, _ in embeds:
+        if result.get(track) != "ok":
+            print(f"  ✘ couldn't embed into {rel(track)} ({result.get(track)}); kept {os.path.basename(sc)}")
+            continue
+        if sc not in keeps:
+            os.remove(sc)
+        done_dirs.add(os.path.dirname(track))
+    for p, _ in deletes:
+        os.remove(p)
+    for d in sorted(done_dirs):  # let beets see the new lyrics
+        subprocess.run([beet_bin(), "update", "-F", "lyrics", f"path:{d}"], capture_output=True)
+    print("✓ Lyrics files done")
+
+
+def stage_fetch_lyrics():
+    """--lyrics: download lyrics (LRCLIB) for tracks that still have none."""
+    rows = db().execute("SELECT artist, album, title FROM items WHERE COALESCE(lyrics, '') = '' "
+                        "ORDER BY artist, album, track").fetchall()
+    if not rows:
+        return
+    header("Download lyrics for tracks without any")
+    for r in rows[:20]:
+        line("[FETCH]", fmt_item(r), CYN)
+    if len(rows) > 20:
+        print(f"  … and {len(rows) - 20} more (music check no-lyrics lists them all)")
+    print(f"\nSummary: look up {len(rows)} tracks; found lyrics are embedded, the rest stay as they are.\n")
+    if not confirm("lyrics", f"look up {len(rows)} tracks"):
+        print("Skipped. No lyrics were downloaded.")
+        return
+    beet("lyrics", "lyrics::^$")
+    left = db().execute("SELECT COUNT(*) FROM items WHERE COALESCE(lyrics, '') = ''").fetchone()[0]
+    print(f"✓ Found lyrics for {len(rows) - left} of {len(rows)} tracks")
+
+
+def stage_covers(tree, refresh):
+    """folder.jpg → cover.jpg, missing artist pictures."""
+    renames, artists = [], []
+    for d, files in tree.items():
+        names = set(files)
+        for f in files:
+            if f.lower() == "folder.jpg":
+                renames.append((os.path.join(d, f), os.path.join(d, "cover.jpg"), "cover.jpg" in names))
+    for name in sorted(os.listdir(MUSIC_DIR)):
+        p = MUSIC_DIR / name
+        if name in EXCLUDE_TOP or name == "Various Artists" or not p.is_dir():
+            continue
+        if refresh or not (p / "cover.jpg").exists():
+            artists.append(name)
+    if not (renames or artists):
+        return
+    header("Covers and artist pictures")
+    for src, dst, dup in renames:
+        if dup:
+            line("[DELETE]", f"{rel(src)}  (cover.jpg already there)", RED)
+        else:
+            line("[RENAME]", f"{rel(src)} → cover.jpg", YEL)
+    for a in artists:
+        line("[REPLACE]" if (MUSIC_DIR / a / "cover.jpg").exists() else "[DOWNLOAD]",
+             f"{a}/cover.jpg  (artist picture from Deezer)", CYN)
+    print(f"\nSummary: {len(renames)} album covers, {len(artists)} artist pictures.\n")
+    if not confirm("update", f"{len(renames)} covers, {len(artists)} artist pictures"):
+        print("Skipped. Nothing in this step was changed.")
+        return
+    for src, dst, dup in renames:
+        os.remove(src) if dup else shutil.move(src, dst)
+    for a in artists:
+        fetch_artist_picture(a)
+    print("✓ Covers done")
+
+
+def fetch_artist_picture(name):
+    url = "https://api.deezer.com/search/artist?q=" + urllib.parse.quote(name)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=15) as r:
+            data = json.loads(r.read().decode()).get("data") or []
+        pick = next((d for d in data if d.get("name", "").lower() == name.lower()), data[0] if data else None)
+        img = pick and pick.get("picture_xl")
+        if not img:
+            print(f"  ✘ no Deezer picture for {name}")
+            return
+        with urllib.request.urlopen(urllib.request.Request(img, headers={"User-Agent": USER_AGENT}), timeout=15) as r:
+            (MUSIC_DIR / name / "cover.jpg").write_bytes(r.read())
+        print(f"  ✓ artist picture: {name}")
+    except Exception as e:
+        print(f"  ✘ artist picture for {name}: {e}")
+
+
+def import_overrides():
+    """beet options for interactive, fingerprint-matched imports: quiet off and
+    duplicates asked about (overriding config.yaml for this run only), and the
+    chroma plugin loaded on top of whatever plugins the config already has."""
+    py = beets_python()
+    plugins = []
+    if py:
+        out = subprocess.run([py, "-E", "-c", "from beets import config; config.read(); "
+                              "print(','.join(config['plugins'].as_str_seq()))"],
+                             capture_output=True, text=True).stdout.strip()
+        plugins = [x for x in out.split(",") if x]
+    if "chroma" not in plugins:
+        plugins.append("chroma")
+    if not shutil.which("fpcalc"):
+        print(f"{YEL}  Warning: fpcalc (chromaprint-tools) isn't installed, so matching by sound "
+              f"won't work; beets will match by tags only.{RST}")
+    overlay = Path(tempfile.gettempdir()) / f"music-import-{os.getpid()}.yaml"
+    overlay.write_text("import:\n  quiet: no\n  duplicate_action: ask\nchroma:\n  auto: yes\n")
+    atexit.register(lambda: overlay.unlink(missing_ok=True))
+    return ["-c", str(overlay), "-p", ",".join(plugins)]
+
+
+def stage_import(tree):
+    con = db()
+    known = {item_path(r[0]) for r in con.execute("SELECT path FROM items")}
+    max_id = con.execute("SELECT COALESCE(MAX(id), 0) FROM items").fetchone()[0]
+    new_dirs = sorted(d for d, files in tree.items()
+                      if any(os.path.splitext(f)[1].lower() in AUDIO_EXTS and os.path.join(d, f) not in known for f in files))
+    if not new_dirs:
+        return
+    header("Import new folders into beets")
+    for d in new_dirs:
+        line("[IMPORT]", rel(d), GRN)
+    print("\n  Matched by sound (chroma/AcoustID fingerprints) as well as tags, and beets asks\n"
+          "  you about every album it isn't sure of (A apply, M more, E search, I ID, U as-is,\n"
+          "  S skip); duplicates are asked about too, never removed. Only these folders.\n"
+          "  Then, for the new tracks: lyrics, cover art (fetch + embed), genres (lastgenre)\n"
+          "  and Jellyfin artist tags.")
+    print(f"\nSummary: {len(new_dirs)} folders to import.\n")
+    if not confirm("import", f"{len(new_dirs)} folders"):
+        print("Skipped. Nothing was imported.")
+        return
+    beet(*import_overrides(), "import", "-I", *new_dirs)
+    q = f"id:{max_id + 1}.."
+    if subprocess.run([beet_bin(), "ls", "-f", "$id", q], capture_output=True, text=True).stdout.strip():
+        for args in (["lyrics", q], ["fetchart", q], ["embedart", "-y", q], ["lastgenre", q],
+                     ["modify", "-y", "-w", "artists::.+", "artist=$jellyfin_artist", q]):
+            print(f"→ beet {args[0]}")
+            beet(*args)
+    print("✓ Import done")
+
+
+def stage_romaji():
+    plan = run_helper("romaji-plan")
+    plan = [c for c in plan if c["old"] != c["new"]]
+    if not plan:
+        return
+    header("Japanese script → romaji")
+    groups = {}
+    for c in plan:
+        if c["kind"] != "lyrics":
+            groups.setdefault((c["field"], c["old"], c["new"]), set()).add(c["id"])
+    for (field, old, new), ids in sorted(groups.items()):
+        line("[ROMAJI]", f"{field}: {old} → {new}  ({len(ids)})", YEL)
+    lyr = [c for c in plan if c["kind"] == "lyrics"]
+    for c in lyr:
+        line("[ROMAJI]", f"lyrics: {c['label']}  (original kept in LYRICS_ORIGINAL)", YEL)
+    print(f"\nSummary: {len(groups)} tag changes, {len(lyr)} lyrics; renamed tracks are moved to match.\n")
+    if not confirm("romaji", f"{len(groups)} tag changes, {len(lyr)} lyrics"):
+        print("Skipped. Nothing in this step was changed.")
+        return
+    moved = run_helper("romaji-apply", plan)
+    if moved:
+        beet("move", *[f"id:{i}" for i in moved.split()])
+    print("✓ Romaji done")
+
+
+def cmd_update(args):
+    refresh = fetch = False
+    for a in args:
+        if a == "--refresh-artists":
+            refresh = True
+        elif a == "--lyrics":
+            fetch = True
+        else:
+            print("Usage: music update [--lyrics] [--refresh-artists]\n\n"
+                  "  Library maintenance, in this order. Each step shows its changes and asks\n"
+                  "  twice; declining one skips it and moves on. Steps with nothing to do are\n"
+                  "  skipped silently.\n"
+                  "    0. deleted       tracks gone from disk but still in the database:\n"
+                  "                     confirm, then remove them from the database and your\n"
+                  "                     playlists (no music files are touched)\n"
+                  "    1. lyrics files  embed loose .lrc/.txt lyrics into their track (any\n"
+                  "                     format; synced .lrc preferred; Japanese → romaji), then\n"
+                  "                     delete them, their duplicates, and strays with no track\n"
+                  "    2. download      --lyrics only: look up lyrics (LRCLIB) for every track\n"
+                  "                     that still has none\n"
+                  "    3. covers        folder.jpg → cover.jpg; missing artist pictures from\n"
+                  "                     Deezer (all of them with --refresh-artists)\n"
+                  "    4. import        only folders with tracks beets doesn't know yet:\n"
+                  "                     matched by sound (chroma) and tags, and beets asks\n"
+                  "                     you about any album it isn't sure of (and about\n"
+                  "                     duplicates); then their lyrics, art and genres\n"
+                  "    5. romaji        Japanese artist/album/title tags and lyrics → romaji")
+            return 0 if a in ("-h", "--help") else 1
+    beet_bin()
+    need_library()
+    print(f"Scanning {tilde(MUSIC_DIR)}…")
+    tree = scan_library()
+    stage_gone(tree)
+    stage_lyric_files(tree)
+    if fetch:
+        stage_fetch_lyrics()
+    stage_covers(tree, refresh)
+    stage_import(scan_library())  # rescan: earlier steps may have changed files
+    stage_romaji()
+    print("Done.")
+
+
+# -------------------------------------------------------------------- main ---
+USAGE = f"""music — check and maintain the beets music library
+
+Usage: music COMMAND [ARGS]
+
+Commands:
+  check NAME… | all        read-only checks of the library
+  check -h                 list every check and what it does
+  update [--lyrics] [--refresh-artists]
+                           loose lyrics files, lyrics download (--lyrics), covers,
+                           artist pictures, import, romaji: each step previewed
+                           (music update -h)
+  missing [--scan] [CSV]   songs/artists in your Apple Music export that you don't
+                           have; writes a timestamped report to data/
+  censored [--deep]        find likely clean/radio-edit versions; report to data/
+  plays PLAYBACK.LOG       add Rockbox plays to mpv's play counts
+  tidy                     delete Jellyfin's .nfo/backdrop/logo/banner files
+
+Commands that change files show every change and ask twice (y/N, then the
+command's name).
+
+Library:  {tilde(MUSIC_DIR)}
+Database: {tilde(BEETS_DB)}
+Both come from beets' config: {tilde(BEETS_CONFIG)}"""
+
+COMMANDS = {"check": cmd_check, "update": cmd_update, "missing": cmd_missing,
+            "censored": cmd_censored, "plays": cmd_plays, "tidy": cmd_tidy}
+
+
+def usage():
+    return USAGE
+
+
+def main():
+    signal.signal(signal.SIGINT, lambda *_: (print("\nInterrupted.", file=sys.stderr), os._exit(130)))
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(usage())
+        return 0
+    if args[0] not in COMMANDS:
+        print(usage(), file=sys.stderr)
+        return 1
+    return COMMANDS[args[0]](args[1:]) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

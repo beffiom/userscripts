@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notification History
+Comment=Browse past notifications
+Exec=/home/beffiom/.config/userscripts/bin/notifications -d
+Icon=/home/beffiom/.config/userscripts/share/icons/notifications.png
+Terminal=false
+Categories=Utility;
+Keywords=notifications;mako;history;

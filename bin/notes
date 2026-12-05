@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# notes — browse and open notes: fzf in the terminal, or a folder-by-folder
+# vicinae browser (-d) that opens files in a new terminal tab.
+set -uo pipefail # NOT set -e: dmenu exits 1 on cancel, which is normal
+
+usage() {
+    cat <<EOF
+notes — browse and open your notes
+
+Usage: notes [-d] [DIRECTORY]
+
+  (no options)   search every note with fzf; Enter opens it here in \$EDITOR
+  DIRECTORY      browse this folder instead of $ROOT_DIR
+Options:
+  -d             vicinae browser: folders first, Esc goes up a folder;
+                 files open in a new $TERMINAL tab
+  -h             show this help
+EOF
+}
+
+# ----------------------------------------------------------------- globals ---
+ROOT_DIR="$HOME/Documents/Notes" # root of the notes tree
+TERMINAL="ghostty"               # terminal backend
+EDITOR="nvim"                    # editor backend
+
+MAX_DEPTH=12       # recursion depth, relative to the viewed folder
+MAX_ITEMS=2000     # cap on the recursive section
+SNIFF_BYTES=524288 # only content-sniff files smaller than this
+INCLUDE_HIDDEN=0   # 1 = also index dotfiles (e.g. .env)
+
+VICINAE_BIN="${VICINAE_BIN:-vicinae}"
+
+TEXT_EXTS="md markdown mdx txt text org norg rst adoc asciidoc csv tsv json jsonc
+yaml yml toml ini conf cfg env xml html htm css scss sass less js jsx ts tsx mjs
+cjs vue svelte astro py rb php pl lua vim el clj ex exs erl hs sh bash zsh fish
+ps1 bat c h cc cpp hpp rs go java kt kts swift m mm cs fs sql graphql gql tex bib
+diff patch srt vtt log gitignore editorconfig nix"
+
+IGNORED_DIRS="node_modules .git .hg .svn .obsidian .trash __pycache__ .venv venv .cache dist build"
+
+declare -a VIEW_PATH=() VIEW_LABEL=() VIEW_KIND=()
+declare -a EDIT_ARGS=()
+
+# ----------------------------------------------------------------- helpers ---
+MENU=0
+warn() { if ((MENU)); then notify-send -a notes "Notes" "$1"; else printf 'notes: %s\n' "$1" >&2; fi; }
+
+file_size() { stat -c %s -- "$1" 2>/dev/null || stat -f %z -- "$1" 2>/dev/null; }
+
+ignore_name() {
+    local name=$1 d
+    if [ "$INCLUDE_HIDDEN" -eq 0 ]; then
+        [[ $name == .* ]] && return 0
+    fi
+    for d in $IGNORED_DIRS; do [ "$name" = "$d" ] && return 0; done
+    return 1
+}
+
+is_text_file() {
+    local f=$1 base=${1##*/} ext="" size
+    if [[ $base == *.* ]]; then
+        ext=${base##*.}
+        ext=${ext,,}
+        case " $TEXT_EXTS " in *" $ext "*) return 0 ;; esac
+    fi
+    size=$(file_size "$f") || return 1
+    ((size > SNIFF_BYTES)) && return 1
+    ((size == 0)) && return 0
+    LC_ALL=C grep -Iq '' -- "$f" 2>/dev/null # -I = skip binary files
+}
+
+# --------------------------------------------------- editor handlers (swap) ---
+set_editor_command() {
+    case "$EDITOR" in
+    nvim | neovim) EDIT_ARGS=(nvim -O) ;;
+    # helix)     EDIT_ARGS=(hx) ;;
+    # kakoune)   EDIT_ARGS=(kak) ;;
+    *) EDIT_ARGS=("$EDITOR") ;;
+    esac
+}
+
+# ------------------------------------------------- terminal handlers (swap) ---
+terminal_running() {
+    case "$TERMINAL" in
+    ghostty) pgrep -x ghostty >/dev/null 2>&1 ;;
+    *) return 1 ;;
+    esac
+}
+
+terminal_open_tab() { # $1 = file
+    case "$TERMINAL" in
+    ghostty)
+        ghostty +new-tab --working-directory="$(dirname -- "$1")" \
+            -e "${EDIT_ARGS[@]}" "$1" >/dev/null 2>&1
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+terminal_open_window() { # $1 = file
+    case "$TERMINAL" in
+    ghostty)
+        nohup ghostty --working-directory="$(dirname -- "$1")" \
+            -e "${EDIT_ARGS[@]}" "$1" >/dev/null 2>&1 &
+        disown 2>/dev/null || true
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+open_file() {
+    local file=$1
+    [ -f "$file" ] || {
+        warn "no longer exists: $file"
+        return 1
+    }
+    if terminal_running && terminal_open_tab "$file"; then return 0; fi
+    terminal_open_window "$file"
+}
+
+# ---------------------------------------------------------------- indexing ---
+build_view() {
+    local dir=$1 p name n=0 d
+    local -a prune=(-name '.*')
+
+    VIEW_PATH=()
+    VIEW_LABEL=()
+    VIEW_KIND=()
+
+    [ "$INCLUDE_HIDDEN" -eq 1 ] && shopt -s dotglob
+
+    # 1. immediate sub-directories
+    for p in "$dir"/*/; do
+        [ -d "$p" ] || continue
+        p=${p%/}
+        name=${p##*/}
+        ignore_name "$name" && continue
+        VIEW_PATH+=("$p")
+        VIEW_LABEL+=("$name/")
+        VIEW_KIND+=("dir")
+    done
+
+    # 2. text files directly in this folder
+    for p in "$dir"/*; do
+        [ -f "$p" ] || continue
+        ignore_name "${p##*/}" && continue
+        is_text_file "$p" || continue
+        VIEW_PATH+=("$p")
+        VIEW_LABEL+=("$p")
+        VIEW_KIND+=("file")
+    done
+
+    [ "$INCLUDE_HIDDEN" -eq 1 ] && shopt -u dotglob
+
+    # 3. everything below, files only
+    [ "$INCLUDE_HIDDEN" -eq 0 ] || prune=()
+    for d in $IGNORED_DIRS; do
+        if ((${#prune[@]})); then prune+=(-o -name "$d"); else prune+=(-name "$d"); fi
+    done
+
+    local find_expr=()
+    if ((${#prune[@]})); then
+        find_expr=(\( "${prune[@]}" \) -prune -o -type f -print0)
+    else
+        find_expr=(-type f -print0)
+    fi
+
+    while IFS= read -r -d '' p; do
+        ((n >= MAX_ITEMS)) && break
+        is_text_file "$p" || continue
+        VIEW_PATH+=("$p")
+        VIEW_LABEL+=("$p")
+        VIEW_KIND+=("file")
+        ((n++))
+    done < <(find "$dir" -mindepth 2 -maxdepth "$MAX_DEPTH" "${find_expr[@]}" | sort -z)
+
+    # 4. parent entry, anywhere except the root
+    if [ "$dir" != "$ROOT_DIR" ]; then
+        VIEW_PATH+=("$(dirname -- "$dir")")
+        VIEW_LABEL+=("..")
+        VIEW_KIND+=("up")
+    fi
+}
+
+# -------------------------------------------------------------------- main ---
+# fzf_pick — every note under ROOT_DIR (same filters as the vicinae view),
+# opened in the editor in this terminal
+fzf_pick() {
+    local i sel files=() bat=cat
+    command -v fzf >/dev/null || {
+        warn "fzf not found"
+        exit 1
+    }
+    command -v bat >/dev/null && bat="bat --color=always --style=plain --paging=never"
+    build_view "$ROOT_DIR"
+    for i in "${!VIEW_PATH[@]}"; do
+        [[ "${VIEW_KIND[$i]}" == file ]] && files+=("${VIEW_PATH[$i]#"$ROOT_DIR"/}")
+    done
+    ((${#files[@]})) || {
+        warn "no text files in $ROOT_DIR"
+        exit 1
+    }
+    sel=$(printf '%s\n' "${files[@]}" | sort -u |
+        (cd -- "$ROOT_DIR" && fzf --prompt 'notes> ' --preview "$bat {}" --preview-window 'right:60%')) || exit 0
+    [[ -n "$sel" ]] || exit 0
+    cd -- "$(dirname -- "$ROOT_DIR/$sel")" || exit 1
+    exec "${EDIT_ARGS[@]}" "$ROOT_DIR/$sel"
+}
+
+main() {
+    local a
+    for a in "$@"; do
+        case $a in
+        -d | --dmenu) MENU=1 ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        -*)
+            usage >&2
+            exit 1
+            ;;
+        *) ROOT_DIR=$(cd -- "$a" 2>/dev/null && pwd) || {
+            warn "not a folder: $a"
+            exit 1
+        } ;;
+        esac
+    done
+    set_editor_command
+
+    [ -d "$ROOT_DIR" ] || {
+        warn "root not found: $ROOT_DIR"
+        exit 1
+    }
+    ((MENU)) || fzf_pick
+
+    command -v "$VICINAE_BIN" >/dev/null 2>&1 ||
+        {
+            warn "$VICINAE_BIN not on PATH"
+            exit 1
+        }
+    command -v "${EDIT_ARGS[0]}" >/dev/null 2>&1 ||
+        warn "editor '${EDIT_ARGS[0]}' not on PATH"
+
+    vm_nav screen_dir "$ROOT_DIR"
+    exit 0
+}
+
+# Screens for lib/vmenu.sh: Esc (or "..") goes back one folder; Esc at the
+# root closes.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+screen_dir() { # DIR
+    local current=$1 sel i title
+    build_view "$current"
+    if ((${#VIEW_PATH[@]} == 0)); then
+        warn "no text files in $current"
+        exit 1
+    fi
+    if [ "$current" = "$ROOT_DIR" ]; then
+        title="Notes"
+    else
+        title="Notes · ${current##*/}"
+    fi
+
+    sel=$(printf '%s\n' "${VIEW_LABEL[@]}" |
+        vm_pick -n "$title" -s "{count} items" -p "Search $title…") ||
+        return "$VM_BACK"
+
+    for i in "${!VIEW_LABEL[@]}"; do
+        [ "${VIEW_LABEL[$i]}" = "$sel" ] && break
+    done
+    [ "${VIEW_LABEL[$i]}" = "$sel" ] || return "$VM_STAY" # typed text, no match
+
+    case "${VIEW_KIND[$i]}" in
+    dir) vm_go screen_dir "${VIEW_PATH[$i]}" ;;
+    up) return "$VM_BACK" ;; # folders are opened one level at a time, so ".." is back
+    file)
+        open_file "${VIEW_PATH[$i]}"
+        exit 0
+        ;;
+    esac
+}
+
+main "$@"

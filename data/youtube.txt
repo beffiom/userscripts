@@ -1,0 +1,207 @@
+Games:::/noclip:::@NoclipDocs:::en
+Cards:::AbbsterTCG:::@AbbsterTCG:::en
+Video Essays:::Abroad in Japan:::@AbroadinJapan:::en
+Manga:::Ah Lecks:::@Ah_Lecks:::en
+Games:::Ahoy:::@XboxAhoy:::en
+Manga:::Aleczandxr:::@Aleczandxr:::en
+Health:::Aline Dessine:::@Aline_dessine:::fr
+Games:::Altsito:::@noclipalt:::en
+History:::ANIKI:::@anikihistory:::en
+Lifestyle:::Anja's ArtWorld:::@AnjasArtWorld:::en
+Lifestyle:::Anna Uncharted:::@annauncharted:::en
+History,Philosophy:::Arthur Greenwood:::@Arthur.C.Greenwood:::en
+Cards:::ArtressTCG:::@artresstcg:::en
+TV & Film:::Auteur Cinema:::@AuteurCinema:::en
+Spooky:::Barely Sociable:::@BarelySociable:::en
+Spooky:::Bella Fiori:::@bellafiori:::en
+Manga:::Blank Thoughts:::@BlankThoughts:::en
+News & Business:::Bloomberg Originals:::@business:::en
+Sports:::BLTV Classic:::@BLTVClassic:::en
+Manga:::Bonsai Pop:::@Bonsaipop:::en
+Sports:::Boxing After Dark:::@BoxingAfterDark:::en
+Technology:::Bread on Penguins:::@BreadOnPenguins:::en
+Technology,Lifestyle:::bugswriter:::@bugswriter_:::en
+News & Business:::Business Casual:::@BusinessCasual:::en
+News & Business:::Business Insider:::@BusinessInsider:::en
+Lifestyle:::Cade Prior:::@CadePriorFilms:::en
+Self Development:::Captain Sinbad:::@CaptainSinbad:::en
+Lifestyle:::cemeteryf0g:::@cemeteryf0g:::en
+Spooky:::Chill Fuel:::@ChillFuel:::en
+Lifestyle:::chon digital:::@chon.digital:::en
+Cards:::Cimoooooooo:::@Cimoooooooo:::en
+Lifestyle:::CKSPACE:::@CKSPACE:::en
+News & Business:::CNBC:::@CNBC:::en
+News & Business:::CNBC Make It:::@CNBCMakeIt:::en
+History,Philosophy:::Cogito:::@CogitoEdu:::en
+Video Essays:::ColdFusion:::@ColdFusion:::en
+Technology:::Computerphile:::@Computerphile:::en
+Spooky:::Darkness Prevails:::@DarknessPrevails:::en
+Lifestyle:::David Achu:::@david_is_achu:::en
+Language:::Days and Words:::@daysandwords:::en
+Technology:::DevOps Toolbox:::@devopstoolbox:::en
+Manga:::dilfosaur:::@dilfosaur:::en
+Technology:::Dreams of Autonomy:::@dreamsofautonomy:::en
+Technology:::Dreams of Code:::@dreamsofcode:::en
+Philosophy:::Eco Gecko:::@EcoGecko:::en
+Lifestyle:::ecofriend. lia:::@ecofriendlia:::en
+Philosophy:::Einzelgänger:::@Einzelgänger:::en
+Philosophy:::Epoch Philosophy:::@epochphilosophy:::en
+Lifestyle:::eyes of leo:::@shotbywang:::en
+Spooky:::Farrell McGuire:::@farrellmcguire:::en
+History:::Feature History:::@FeatureHistory:::en
+Video Essays:::fern:::@fern-tv:::en
+Manga:::Get In The Robot:::@GetInTheRobot:::en
+Lifestyle:::Glink:::@GlinkBetweenWorlds:::en
+Lifestyle:::Glory's Stories:::@glorysstories:::en
+Games:::GmanLives:::@Gggmanlives:::en
+Technology:::Green Code:::@Green-Code:::en
+Games:::HeavynSent:::@Vynsent:::en
+Manga:::Hiding in Public:::@HidinginPublic:::en
+Lifestyle:::Hitomi Mochizuki:::@HitomiMochizuki222:::en
+Health:::Hybrid Athlete 40:::@HybridAthlete40:::en
+Spooky:::Inside A Mind:::@Inside-A-Mind:::en
+Games,Manga:::Internet Pitstop:::@InternetPitstop:::en
+Games:::IsaacOS:::@Isaac-OS:::en
+Lifestyle:::Isabel Paige:::@isabel_paige:::en
+Games:::Jacob Geller:::@JacobGeller:::en
+Health:::Jakob Ottesen:::@jakobottesen:::en
+Lifestyle:::James Scholz:::@JamesScholz:::en
+Health,Manga:::JaxBlade:::@JaxBlade:::en
+Sports:::Jib Rules:::@JibRules:::en
+Sports:::Jib Rules 101:::@JibRules101:::en
+Philosophy:::Johnathan Bi:::@bi.johnathan:::en
+Games:::JohneAwesome:::@JohneAwesome:::en
+Sports:::Joseph Vincent:::@JoeVincentPresents:::en
+Philosophy:::Jules:::@julestheking:::en
+Games:::Juniper Dev:::@JuniperDev:::en
+TV & Film:::Just One More Thing:::@JustOneMoreThing_YT:::en
+Lifestyle:::jvscholz:::@jvscholz:::en
+Sports:::JxmyHighroller:::@JxmyHighroller:::en
+Health:::K boges:::@Kboges:::en
+Self Development:::Kaal Raam:::@kaalraam:::en
+Language:::karii:::@kariixxkarii:::en
+Language:::Language Simp:::@LanguageSimp:::en
+Language:::languagejones:::@languagejones:::en
+Technology:::LaurieWired:::@lauriewired:::en
+Spooky:::Lazy Masquerade:::@LazyMasquerade:::en
+Lifestyle:::Leah's Fieldnotes:::@leahsfieldnotes:::en
+Manga,Self Development:::Lessons From Manga:::@LessonsFromAnime:::en
+Lifestyle:::Life Of Riza:::@LifeOfRiza:::en
+Games,TV & Film:::Life of Slice:::@LifeofSlicey1:::en
+TV & Film:::Like Stories of Old:::@LikeStoriesofOld:::en
+Lifestyle:::Living Big In A Tiny House:::@livingbig:::en
+Technology:::Low Level:::@LowLevelTV:::en
+Lifestyle,Technology:::Luke Smith:::@LukeSmithxyz:::en
+Lifestyle:::LuvstarKei:::@luvstarkei:::en
+Lifestyle:::LuvstarKei IRL:::@luvstarkeiirl:::en
+Technology,Lifestyle:::Mashed:::@MashedLinux:::en
+Manga:::Mathwiz:::@MathWizHQ:::en
+Lifestyle:::Matt D'Avella:::@mattdavella:::en
+Health:::Matt Furey - Combat Conditioning:::@mattfureysays7710:::en
+Language:::Matt vs the World:::@mattvsworld:::en
+Games:::Mayorski:::@Mayorski:::en
+Technology:::Mental Outlaw:::@MentalOutlaw:::en
+Health:::Michael Eckert:::@MichaelEckert:::en
+Sports:::Michael MacKelvie:::@michaelmackelvie:::en
+Philosophy:::Michael Sugrue:::@dr.michaelsugrue:::en
+Lifestyle:::Michelle Gia:::@MichelleGia:::en
+Cards:::Minhooty:::@minhooty:::en
+Health:::Minus The Gym:::@MinusTheGym:::en
+Technology:::Mischa van den Burg:::@mischavandenburg:::en
+Video Essays:::misteramazing:::@misteramazing:::en
+Games:::Modern Vintage Gamer:::@ModernVintageGamer:::en
+Video Essays:::More Perfect Union:::@moreperfectunion:::en
+Lifestyle:::Movementum:::@Movementum:::en
+Video Essays,Games:::NakeyJakey:::@NakeyJakey:::en
+Lifestyle:::nao:::@nao_in_the_studio:::ja
+Video Essays,Lifestyle:::Nathan Zed:::@TheThirdPew:::en
+Sports,Video Essays:::nathaniel cho:::@whosnathanielcho:::en
+Technology,Video Essays,History:::NationSquid:::@nationsquid:::en
+Technology:::Navek:::@navekeng:::en
+Cards:::Nerdy Life of Status Kuo:::@nerdylifeofstatuskuo:::en
+Spooky:::Nexpo:::@Nexpo:::en
+Spooky:::Nick Crowley:::@NickCrowley:::en
+Spooky:::Night Mind:::@NightMind:::en
+Spooky:::NightDocs:::@NightDocs:::en
+Manga:::No Bones:::@nobones:::en
+News & Business:::Nomad Capitalist:::@nomadcapitalist:::en
+Philosophy:::Not Just Bikes:::@NotJustBikes:::en
+Health:::Nsima Inyang:::@nsimaInyang:::en
+Health:::pana68 - ENG:::@pana68ENG:::en
+Technology,Games,Philosophy:::PewDiePie:::@PewDiePie:::en
+Sports:::Plaantik:::@plaantik:::en
+Games:::PlayItEssays:::@PlayItEssays:::en
+Games:::Polygon:::@polygon:::en
+Video Essays:::PolyMatter:::@PolyMatter:::en
+Games:::Professor Khury:::@ProfessorKhuryGaming:::en
+Sports:::Rabona TV:::@RabonaTV:::en
+Sports:::Rabona TV:::@RabonaTV:::en
+Sports:::Raymar Football:::@RaymarFootball:::en
+Self Development:::RedFrost Motivation:::@RedFrostMotivation:::en
+Spooky:::ReignBot:::@ReignBot:::en
+Lifestyle:::Reysu:::@reysu:::en
+Manga:::Sage's Rain:::@SagesRain:::en
+Sports:::Sam Ellis:::@samellis:::en
+Self Development:::Sam Tree:::@SamTreeTV:::en
+Lifestyle:::Samurai Matcha:::@SamuraiMatcha:::en
+Manga:::Scamboli Reviews:::@ScamboliReviews:::en
+History,Video Essays:::Sean Munger:::@SeanMunger:::en
+Philosophy:::Second Thought:::@SecondThought:::en
+Sports:::Secret Base:::@SecretBaseSBN:::en
+Lifestyle:::Sedona Christina:::@SedonaChristina:::en
+Lifestyle:::Sena Shimotsuma:::@SenaShimotsuma:::en
+Health:::shai:::@shystillsleepy:::en
+Music:::Shoes in the Dryer:::@ShoesInTheDryer:::en
+Lifestyle:::simply by christine:::@simplybychristine:::en
+Spooky:::Slightly Sociable:::@SlightlySociable:::en
+Manga,Games:::Sock Sensei:::@socksensei:::en
+Technology,Games:::SomeOrdinaryGamers:::@SomeOrdinaryGamers:::en
+Lifestyle:::Sorekara Travel:::@sorekaratravel4533:::en
+Cards:::Squiddys:::@Squiddys:::en
+Manga:::STEVEM:::@Stevem:::en
+Manga:::Sufferents:::@Sufferents:::en
+Manga:::Super Eyepatch Wolf:::@supereyepatchwolf0:::en
+Philosophy:::Tale Foundry:::@TheTaleFoundry:::en
+Health:::Tao Physique:::@Taophysique:::en
+Cards:::Team Starlight Yu-Gi-Oh:::@TeamStarlightYGO:::en
+Technology:::TechHut:::@TechHut:::en
+Technology:::Techlore:::@techlore:::en
+Spooky:::That Chapter:::@ThatChapter:::en
+Philosophy:::The Ark:::@HeroicIdeal:::en
+TV & Film:::The Beauty Of:::@TheBeautyOf:::en
+Technology:::The Hated One:::@TheHatedOne:::en
+Sports:::The Long Play:::@TheLongPlayUK:::en
+Philosophy:::The Machiavellians:::@TheMachiavellians:::en
+Manga:::The Masked Man:::@TheMaskedMan:::en
+Technology:::The PrimeTime:::@ThePrimeTimeagen:::en
+History,Philosophy:::Then & Now:::@ThenNow:::en
+Technology:::ThePrimeagen:::@ThePrimeagen:::en
+Technology:::This Does Not Compute:::@ThisDoesNotCompute:::en
+Lifestyle:::Thoughtworthy Co:::@ThoughtworthyCo:::en
+News & Business:::TLDR Business:::@TLDRbusiness:::en
+News & Business:::TLDR News Global:::@TLDRnewsGLOBAL:::en
+Manga:::Totally Not Mark:::@TotallyNotMark:::en
+Manga,Games:::Trash Taste:::@TrashTaste:::en
+Language:::Trenton:::@トレントン:::en
+History:::TRNGL:::@TRNGL:::en
+Technology:::Tsoding:::@Tsoding:::en
+Technology:::typecraft:::@typecraft_dev:::en
+Philosophy:::Uberboyo:::@uberboyo:::en
+Spooky:::Unpredictable:::@unpred.ictable:::en
+Self Development,Philosophy:::Val:::@vongoval:::en
+Video Essays:::VICE:::@VICE:::en
+Technology:::Vimothee:::@sylvanfranklin:::en
+Health:::Viva Longevity!:::@Viva-Longevity:::en
+Video Essays:::Volksgeist:::@Volksgeist:::en
+News & Business:::Vox:::@Vox:::en
+#News & Business:::VOX España:::@vox_españa:::es
+Health:::Wanhee 완희:::@wanheekim:::en
+Philosophy:::Weltgeist:::@WeltgeistYT:::en
+Video Essays:::Wendigoon:::@Wendigoon:::en
+Video Essays:::Wendover Productions:::@Wendoverproductions:::en
+Sports:::Wiloo:::@Wiloo:::fr
+Philosophy:::Wisecrack:::@WisecrackEDU:::en
+Technology:::Wolfgang's Channel:::@WolfgangsChannel:::en
+Lifestyle:::Write Conscious:::@WriteConscious:::en
+Cards:::yifan:::@yifanYGO:::en
+Lifestyle:::МИЦУКО : Mitsuko Vlog:::@mentallyfatigue:::en

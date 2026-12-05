@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# drives — mount and unmount removable drives (udisks, no sudo), from the CLI
+# or a vicinae menu. Unmounted removable filesystems are offered as "Mount …",
+# mounted ones as "Unmount …"; system mounts (/, /home, …) are never listed.
+set -uo pipefail
+
+usage() {
+    cat <<EOF
+drives — mount and unmount removable drives
+
+Usage: drives [-d] [COMMAND]
+
+Commands:
+  list               removable drives and where they're mounted (default)
+  mount DEVICE       mount it, e.g. drives mount /dev/sdb1 (or just sdb1)
+  unmount DEVICE     unmount it
+
+Options:
+  -d                 open the vicinae menu
+  -h                 show this help
+EOF
+}
+
+# Filesystems that can't be mounted directly
+SKIP_FSTYPES="swap crypto_LUKS LVM2_member linux_raid_member"
+# Never offered for unmounting
+PROTECTED_MOUNTS="/ /boot /boot/efi /home /var /usr [SWAP]"
+
+MENU=0
+notify() { notify-send -a drives -u "${2:-low}" "Drives" "$1"; }
+out() { if ((MENU)); then notify "$1"; else printf '%s\n' "$1"; fi; }
+fail() {
+    if ((MENU)); then notify "$1" critical; else printf 'drives: %s\n' "$1" >&2; fi
+    exit 1
+}
+
+has_word() { [[ " $1 " == *" $2 "* ]]; }
+
+# scan → DEV_PATH, DEV_DESC, DEV_MOUNT arrays: the drives we can act on
+scan() {
+    local path size type fstype rm hotplug label mountpoint
+    DEV_PATH=() DEV_DESC=() DEV_MOUNT=()
+    while IFS=$'\x1f' read -r path size type fstype rm hotplug label mountpoint; do
+        [[ "$type" == "part" || "$type" == "disk" ]] || continue
+        [[ -n "$fstype" ]] || continue
+        has_word "$SKIP_FSTYPES" "$fstype" && continue
+        # removable/hotplug devices, plus anything on a SATA/USB disk (sdX)
+        [[ "$rm" == true || "$hotplug" == true || "$path" == /dev/sd* ]] || continue
+        [[ -n "$mountpoint" ]] && has_word "$PROTECTED_MOUNTS" "$mountpoint" && continue
+        DEV_PATH+=("$path")
+        DEV_DESC+=("$size  $fstype${label:+  \"$label\"}")
+        DEV_MOUNT+=("$mountpoint")
+    done < <(lsblk -Jpo PATH,SIZE,TYPE,FSTYPE,RM,HOTPLUG,LABEL,MOUNTPOINT |
+        jq -r '.. | objects | select(has("path"))
+            | [.path, .size, .type, .fstype, .rm, .hotplug, .label, .mountpoint]
+            | map(. // "" | tostring) | join("\u001f")')
+}
+
+# resolve NAME → /dev/… path of a drive from scan (accepts "sdb1" too)
+resolve() {
+    local want=$1 i
+    [[ "$want" == /dev/* ]] || want=/dev/$want
+    for i in "${!DEV_PATH[@]}"; do
+        [[ "${DEV_PATH[$i]}" == "$want" ]] && {
+            printf '%s' "$want"
+            return 0
+        }
+    done
+    return 1
+}
+
+udisks() { # mount|unmount DEVICE
+    local status
+    if status=$(udisksctl "$1" -b "$2" 2>&1); then out "$status"; else fail "$status"; fi
+}
+
+cmd_list() {
+    local i
+    ((${#DEV_PATH[@]})) || {
+        echo "No removable drives found"
+        return
+    }
+    for i in "${!DEV_PATH[@]}"; do
+        printf '%-12s %-28s %s\n' "${DEV_PATH[$i]}" "${DEV_DESC[$i]}" "${DEV_MOUNT[$i]:-(not mounted)}"
+    done
+}
+
+# ------------------------------------------------------------ vicinae menu ---
+# Screens for lib/vmenu.sh: Esc closes (one level).
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+screen_main() {
+    local entries=() i choice action device
+    scan
+    ((${#DEV_PATH[@]})) || {
+        notify "No removable drives found"
+        return 0
+    }
+    for i in "${!DEV_PATH[@]}"; do
+        if [[ -z "${DEV_MOUNT[$i]}" ]]; then
+            entries+=("Mount    ${DEV_PATH[$i]}  ${DEV_DESC[$i]}")
+        else
+            entries+=("Unmount  ${DEV_PATH[$i]}  ${DEV_DESC[$i]}  →  ${DEV_MOUNT[$i]}")
+        fi
+    done
+    choice=$(printf '%s\n' "${entries[@]}" |
+        vm_pick -n "Drives" -p "Mount or unmount a drive" -s "Drives ({count})") || return "$VM_BACK"
+    action=$(awk '{print $1}' <<<"$choice")
+    device=$(awk '{print $2}' <<<"$choice")
+    case "$action" in
+    Mount) udisks mount "$device" ;;
+    Unmount) udisks unmount "$device" ;;
+    *) return "$VM_STAY" ;;
+    esac
+}
+
+# ------------------------------------------------------------------- main ---
+args=()
+for a in "$@"; do
+    case $a in
+    -d | --dmenu) MENU=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+for dep in udisksctl jq lsblk; do command -v "$dep" >/dev/null || fail "$dep not found (udisksctl: install udisks2)"; done
+
+if ((MENU)); then
+    command -v "${VICINAE_BIN:-vicinae}" >/dev/null || fail "vicinae not found"
+    vm_nav screen_main
+    exit 0
+fi
+
+scan
+case "${1:-list}" in
+list) cmd_list ;;
+mount | unmount)
+    [[ -n "${2:-}" ]] || fail "usage: drives $1 DEVICE (see: drives list)"
+    dev=$(resolve "$2") || fail "no removable drive “$2” (see: drives list)"
+    udisks "$1" "$dev"
+    ;;
+help) usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Bookmarks
+Comment=Copy, add or remove bookmarks
+Exec=/home/beffiom/.config/userscripts/bin/bookmarks -d
+Icon=/home/beffiom/.config/userscripts/share/icons/bookmarks.png
+Terminal=false
+Categories=Utility;
+Keywords=bookmarks;links;urls;marks;

@@ -1,0 +1,1863 @@
+#!/usr/bin/env bash
+# dotfiles: back up, restore, audit, revert and self-test dotfiles with rsync.
+# Specification: docs/dotfiles.md
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+# ============================== CONFIGURATION ==============================
+
+# 1. Storage & History Locations
+#    BACKUP_ROOT mirrors $HOME's layout: $HOME/.config/nvim is backed up to
+#    $BACKUP_ROOT/.config/nvim.
+BACKUP_ROOT="$HOME/Documents/backups/dotfiles"
+HISTORY_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dot-sync/history"
+
+# 2. Paths to back up, relative to $HOME (files or directories).
+#    Only these paths are ever read, written, or deleted.
+DOTFILE_PATHS=(
+    ".config/beets"
+    ".config/calibre"
+    ".config/foot"
+    ".config/fish"
+    ".config/ghostty"
+    ".config/kanshi"
+    ".config/mako"
+    ".config/mango"
+    ".config/mangobar"
+    ".config/gammastep"
+    ".config/swayidle"
+    ".config/mpv"
+    ".config/qutebrowser"
+    ".config/userscripts"
+    ".config/vicinae"
+    ".local/share/vicinae/extensions"
+    # launcher entries for userscripts (links into userscripts/applications)
+    ".local/share/applications/audio.desktop"
+    ".local/share/applications/bookmarks.desktop"
+    ".local/share/applications/caffeine.desktop"
+    ".local/share/applications/conf.desktop"
+    ".local/share/applications/drives.desktop"
+    ".local/share/applications/keybinds.desktop"
+    ".local/share/applications/nightlight.desktop"
+    ".local/share/applications/notes.desktop"
+    ".local/share/applications/notifications.desktop"
+    ".local/share/applications/pomodoro.desktop"
+    ".local/share/applications/power.desktop"
+    ".local/share/applications/screenshot.desktop"
+    ".local/share/applications/vpn.desktop"
+    ".local/share/applications/wifi.desktop"
+    ".config/void-cfg"
+    ".config/vifm"
+    ".config/nvim"
+    ".config/zathura"
+    ".config/Kvantum"
+    ".config/qt5ct"
+    ".config/qt6ct"
+    ".icons/default/index.theme"
+    ".config/gtk-3.0/"
+    ".config/gtk-4.0/"
+    ".local/share/icons"
+    ".local/share/themes"
+)
+
+# 3. Exclusions (never copied in either direction; never deleted on the destination)
+EXCLUDE_PATTERNS=(
+    "*.log"
+    "*.tmp"
+    "*.swp"
+    "*.bak"
+    "*.sqlite*"
+    "*.db"
+    "Cache/"
+    "GPUCache/"
+    "Code Cache/"
+    "__pycache__/"
+    "node_modules/"
+    ".git/"
+)
+
+# 4. Optional post-restore permission overrides ("relative/path:::octal_mode").
+#    rsync already preserves each file's permissions, so this is normally empty.
+#    Each rule applies to that exact path only (not recursively), in order.
+PERMISSION_RULES=(
+    # ".ssh:::700"
+    # ".ssh/config:::600"
+)
+
+# ===========================================================================
+
+# Test-only hook: the self-test suite runs this script against a sandbox
+# configuration. Ignored unless DOT_SYNC_IN_TEST=1.
+if [[ "${DOT_SYNC_IN_TEST:-}" == 1 && -n "${DOT_SYNC_TEST_CONFIG:-}" ]]; then
+    # shellcheck source=/dev/null
+    source "$DOT_SYNC_TEST_CONFIG"
+fi
+
+readonly HISTORY_LIMIT=99
+UNSECURE=0 # backup --unsecure: no prompts (for cron); deletions stay recoverable from history
+readonly MIN_RSYNC=30203 # 3.2.3 (--mkpath)
+
+_self=${BASH_SOURCE[0]}
+if [[ $_self == */* ]]; then _self_dir=${_self%/*}; else _self_dir=.; fi
+SELF="$(cd -P -- "$_self_dir" && pwd -P)/${_self##*/}"
+unset _self _self_dir
+
+BAT_CMD=""
+RUN_TMP=""
+INTERRUPTED=0
+NORM_PATHS=()
+
+# ---------------------------------------------------------------------------
+# Section A: traps, logging, dependency check
+# ---------------------------------------------------------------------------
+
+on_error() {
+    local rc=$? line=$1 cmd=$2
+    printf 'dotfiles: error on line %s: %s (exit %s)\n' "$line" "$cmd" "$rc" >&2
+}
+trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+
+if [[ -t 1 ]]; then C_OUT=1; else C_OUT=0; fi
+if [[ -t 2 ]]; then C_ERR=1; else C_ERR=0; fi
+
+_paint() { # fd-is-tty color text
+    if (($1)); then printf '\033[%sm%s\033[0m\n' "$2" "$3"; else printf '%s\n' "$3"; fi
+}
+log_info() { printf '%s\n' "$*"; }
+log_success() { _paint "$C_OUT" 32 "$*"; }
+log_header() { _paint "$C_OUT" 1 "$*"; }
+log_warn() { _paint "$C_ERR" 33 "warning: $*" >&2; }
+log_error() { _paint "$C_ERR" 31 "dotfiles: $*" >&2; }
+die() {
+    log_error "$*"
+    exit 1
+}
+
+INSTALL_LINES=(
+    "Arch:           sudo pacman -S --needed bash rsync gawk diffutils findutils util-linux coreutils fzf bat"
+    "Debian/Ubuntu:  sudo apt install bash rsync gawk diffutils findutils util-linux coreutils fzf bat"
+    "Void:           sudo xbps-install -S bash rsync gawk diffutils findutils util-linux coreutils fzf bat"
+    "Fedora:         sudo dnf install bash rsync gawk diffutils findutils util-linux coreutils fzf bat"
+)
+COREUTILS_CMDS=(mktemp date mv rm rmdir mkdir chmod du sort cat env ln sleep)
+
+# Fills MISSING_DEPS with human-readable names of missing/too-old dependencies.
+find_missing_deps() {
+    MISSING_DEPS=()
+    local c v
+    if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+        MISSING_DEPS+=("bash>=4.4 (found $BASH_VERSION)")
+    fi
+    if command -v rsync >/dev/null 2>&1; then
+        v=$(rsync --version 2>/dev/null) || v=""
+        if [[ $v =~ version\ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            if ((BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] < MIN_RSYNC)); then
+                MISSING_DEPS+=("rsync>=3.2.3 (found ${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]})")
+            fi
+        else
+            MISSING_DEPS+=("rsync>=3.2.3 (version unknown)")
+        fi
+    else
+        MISSING_DEPS+=("rsync")
+    fi
+    for c in awk diff find flock fzf; do
+        if ! command -v "$c" >/dev/null 2>&1; then MISSING_DEPS+=("$c"); fi
+    done
+    for c in "${COREUTILS_CMDS[@]}"; do
+        if ! command -v "$c" >/dev/null 2>&1; then MISSING_DEPS+=("$c (coreutils)"); fi
+    done
+    if command -v bat >/dev/null 2>&1; then
+        BAT_CMD=bat
+    elif command -v batcat >/dev/null 2>&1; then
+        BAT_CMD=batcat
+    else
+        MISSING_DEPS+=("bat")
+    fi
+}
+
+check_dependencies() {
+    find_missing_deps
+    if ((${#MISSING_DEPS[@]} == 0)); then return 0; fi
+    local list="" d
+    for d in "${MISSING_DEPS[@]}"; do list+="${list:+, }$d"; done
+    log_error "required dependencies are not installed: $list"
+    printf 'Install them with:\n' >&2
+    printf '  %s\n' "${INSTALL_LINES[@]}" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+# TILDE <- path with $HOME replaced by ~
+tilde() {
+    if [[ $1 == "$HOME" ]]; then
+        TILDE='~'
+    elif [[ $1 == "$HOME"/* ]]; then
+        TILDE="~/${1#"$HOME"/}"
+    else
+        TILDE=$1
+    fi
+}
+
+# Lexically normalize an absolute path (collapse //, drop . components).
+# Prints the result; fails on relative paths or '..' components.
+lexical_abs() {
+    local p=$1 out="" comp
+    [[ $p == /* ]] || return 1
+    local IFS=/
+    local -a parts
+    read -r -a parts <<<"$p"
+    for comp in "${parts[@]}"; do
+        case $comp in
+        '' | .) continue ;;
+        ..) return 1 ;;
+        esac
+        out+="/$comp"
+    done
+    printf '%s\n' "${out:-/}"
+}
+
+physical() { (cd -P -- "$1" 2>/dev/null && pwd -P); }
+is_within() { [[ $1 == "$2" || $1 == "$2"/* ]]; }
+
+normalize_rel() {
+    local p=$1
+    while [[ $p == *//* ]]; do p=${p//\/\//\/}; done
+    while [[ $p == */ ]]; do p=${p%/}; done
+    NORM=$p
+}
+
+# A safe path relative to some root: non-empty, relative, no '.'/'..' parts.
+safe_rel() {
+    local p=$1
+    [[ -n $p && $p != /* && $p != . && $p != .. && $p != ./* && $p != ../* &&
+        $p != */. && $p != */.. && $p != */./* && $p != */../* ]]
+}
+
+human_kib() {
+    local k=$1
+    if ((k < 1024)); then
+        HUMAN="$k KiB"
+    elif ((k < 1048576)); then
+        HUMAN="$((k / 1024)).$(((k % 1024) * 10 / 1024)) MiB"
+    else
+        HUMAN="$((k / 1048576)).$(((k % 1048576) * 10 / 1048576)) GiB"
+    fi
+}
+
+ensure_private_dir() {
+    if [[ ! -d $1 ]]; then
+        mkdir -p -- "$1"
+        chmod 700 -- "$1"
+    fi
+}
+
+cleanup_run() {
+    if [[ -n $RUN_TMP && -d $RUN_TMP ]]; then rm -rf -- "$RUN_TMP"; fi
+}
+
+# ---------------------------------------------------------------------------
+# Configuration & path validation
+# ---------------------------------------------------------------------------
+
+validate_config() {
+    local -a errs=()
+    local name v home p q i j rule mode
+
+    home=$(lexical_abs "$HOME") || die "HOME is not an absolute path: $HOME"
+
+    for name in BACKUP_ROOT HISTORY_DIR; do
+        v=${!name}
+        if [[ -z $v ]]; then
+            errs+=("$name is empty")
+            continue
+        fi
+        if ! v=$(lexical_abs "$v"); then
+            errs+=("$name must be an absolute path without '..': ${!name}")
+            continue
+        fi
+        if [[ $v == / ]]; then errs+=("$name must not be /"); fi
+        if [[ $v == "$home" ]]; then errs+=("$name must not be \$HOME ($home)"); fi
+        printf -v "$name" '%s' "$v"
+    done
+
+    NORM_PATHS=()
+    if ((${#DOTFILE_PATHS[@]} == 0)); then errs+=("DOTFILE_PATHS is empty"); fi
+    for p in "${DOTFILE_PATHS[@]}"; do
+        normalize_rel "$p"
+        if ! safe_rel "$NORM"; then
+            errs+=("invalid DOTFILE_PATHS entry '$p': must be relative to \$HOME, non-empty, without '.' or '..'")
+            continue
+        fi
+        NORM_PATHS+=("$NORM")
+    done
+    for ((i = 0; i < ${#NORM_PATHS[@]}; i++)); do
+        for ((j = i + 1; j < ${#NORM_PATHS[@]}; j++)); do
+            p=${NORM_PATHS[i]} q=${NORM_PATHS[j]}
+            if [[ $p == "$q" ]]; then
+                errs+=("duplicate DOTFILE_PATHS entry: $p")
+            elif is_within "$p" "$q" || is_within "$q" "$p"; then
+                errs+=("DOTFILE_PATHS entries must not be nested: $p and $q")
+            fi
+        done
+    done
+
+    for rule in "${PERMISSION_RULES[@]}"; do
+        p=${rule%%:::*} mode=${rule##*:::}
+        normalize_rel "$p"
+        if [[ $rule != *:::* ]] || ! safe_rel "$NORM" || [[ ! $mode =~ ^[0-7]{3,4}$ ]]; then
+            errs+=("invalid PERMISSION_RULES entry '$rule' (expected relative/path:::octal_mode)")
+        fi
+    done
+
+    # Lexical overlap checks (before creating anything).
+    if ((${#errs[@]} == 0)); then
+        if is_within "$BACKUP_ROOT" "$HISTORY_DIR" || is_within "$HISTORY_DIR" "$BACKUP_ROOT"; then
+            errs+=("BACKUP_ROOT and HISTORY_DIR must not be the same or nested in each other")
+        fi
+        for name in BACKUP_ROOT HISTORY_DIR; do
+            for p in "${NORM_PATHS[@]}"; do
+                if is_within "${!name}" "$home/$p" || is_within "$home/$p" "${!name}"; then
+                    errs+=("$name (${!name}) overlaps the synced path ~/$p")
+                fi
+            done
+        done
+    fi
+    report_config_errors "${errs[@]}"
+
+    ensure_private_dir "$BACKUP_ROOT"
+    ensure_private_dir "$HISTORY_DIR"
+
+    # Physical (symlink-resolved) overlap checks.
+    local pb ph phome pd
+    pb=$(physical "$BACKUP_ROOT") || die "cannot access BACKUP_ROOT: $BACKUP_ROOT"
+    ph=$(physical "$HISTORY_DIR") || die "cannot access HISTORY_DIR: $HISTORY_DIR"
+    phome=$(physical "$HOME") || die "cannot access HOME: $HOME"
+    if [[ $pb == / || $pb == "$phome" ]]; then errs+=("BACKUP_ROOT resolves to $pb"); fi
+    if [[ $ph == / || $ph == "$phome" ]]; then errs+=("HISTORY_DIR resolves to $ph"); fi
+    if is_within "$pb" "$ph" || is_within "$ph" "$pb"; then
+        errs+=("BACKUP_ROOT and HISTORY_DIR resolve to the same or nested directories")
+    fi
+    for p in "${NORM_PATHS[@]}"; do
+        pd="$phome/$p"
+        if [[ -d $HOME/$p ]]; then pd=$(physical "$HOME/$p") || pd="$phome/$p"; fi
+        for v in "$pb" "$ph"; do
+            if is_within "$v" "$pd" || is_within "$pd" "$v"; then
+                errs+=("$v overlaps the synced path ~/$p")
+            fi
+        done
+    done
+    report_config_errors "${errs[@]}"
+}
+
+report_config_errors() {
+    if (($# == 0)); then return 0; fi
+    local e
+    log_error "configuration is unsafe; nothing was changed:"
+    for e in "$@"; do printf '  - %s\n' "$e" >&2; done
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Section H: run locking
+# ---------------------------------------------------------------------------
+
+acquire_lock() {
+    local action=$1 lock="$HISTORY_DIR/.lock" pid="" act="" started=""
+    exec 9>>"$lock"
+    if ! flock -n 9; then
+        IFS=$'\t' read -r pid act started <"$lock" || true
+        log_error "another run is already in progress (PID ${pid:-unknown}, ${act:-unknown}, started ${started:-unknown})."
+        printf 'This run was not started. Try again after it finishes.\n' >&2
+        exit 1
+    fi
+    printf '%s\t%s\t%s\n' "$$" "$action" "$(date '+%Y-%m-%d %H:%M:%S')" >"$lock"
+}
+
+# ---------------------------------------------------------------------------
+# Section C: prompts & double confirmation
+# ---------------------------------------------------------------------------
+
+# Reads one answer into ASK_REPLY. Fails on EOF or when there is no terminal.
+ask() {
+    ASK_REPLY=""
+    printf '%s' "$1" >&2
+    if [[ ! -t 0 && "${DOT_SYNC_IN_TEST:-}" != 1 ]]; then
+        printf '\n' >&2
+        log_warn "no interactive terminal; treating the answer as 'no'."
+        return 1
+    fi
+    if ! IFS= read -r ASK_REPLY; then
+        printf '\n' >&2
+        return 1
+    fi
+}
+
+abort_declined() {
+    log_info "Aborted. No changes were made."
+    exit 0
+}
+
+confirm_execution() {
+    local action=$1 summary=$2
+    if ((UNSECURE)); then
+        log_info "--unsecure: proceeding with $action ($summary) without confirmation."
+        return 0
+    fi
+    ask "Review the preview above. Proceed with $action ($summary)? [y/N]: " || abort_declined
+    [[ $ASK_REPLY == [yY] ]] || abort_declined
+    ask "FINAL WARNING: Type '$action' to execute live changes: " || abort_declined
+    [[ $ASK_REPLY == "$action" ]] || abort_declined
+}
+
+# ---------------------------------------------------------------------------
+# Section B: awk itemized output formatter
+# ---------------------------------------------------------------------------
+
+read -r -d '' AWK_PREVIEW <<'AWK' || true
+function isset(ch) { return ch != "." && ch != " " && ch != "" }
+BEGIN {
+  nn = nm = nd = no = 0; printed = 0
+  if (color == 1) {
+    RED = "\033[31m"; GRN = "\033[32m"; YEL = "\033[33m"; BLU = "\033[34m"
+    MAG = "\033[35m"; CYN = "\033[36m"; BLD = "\033[1m"; RST = "\033[0m"
+  } else { RED = GRN = YEL = BLU = MAG = CYN = BLD = RST = "" }
+}
+substr($0, 1, 7) == "@@PAIR\t" {
+  split($0, f, "\t")
+  root = f[2]; prefix = f[3]
+  hdr = "── " f[4]
+  if (f[5] != "") hdr = hdr "   " f[5] " → " f[6]
+  shown = 0
+  next
+}
+{
+  line = $0; x = ""
+  if (length(line) < 13 || substr(line, 12, 1) != " ") next
+  path = substr(line, 13)
+  if (substr(line, 1, 10) == "*deleting ") {
+    act = "DELETE"
+  } else {
+    y = substr(line, 1, 1); x = substr(line, 2, 1)
+    if (index("<>ch.", y) == 0 || index("fdLDS", x) == 0) next
+    fl = substr(line, 3, 9)
+    if (fl == "+++++++++") {
+      act = (x == "d") ? "MKDIR" : "NEW"
+    } else {
+      c = substr(fl, 1, 1); s = substr(fl, 2, 1); t = substr(fl, 3, 1); p = substr(fl, 4, 1)
+      other = isset(substr(fl, 5, 1)) || isset(substr(fl, 6, 1)) || isset(substr(fl, 7, 1)) ||
+              isset(substr(fl, 8, 1)) || isset(substr(fl, 9, 1))
+      if (x == "d") {
+        if (isset(c) || isset(s) || other) act = "META"
+        else if (isset(p)) act = "PERMS"
+        else next
+      } else {
+        if (isset(c) || isset(s)) act = "MODIFY"
+        else if (isset(p) && !isset(t) && !other) act = "PERMS"
+        else if (isset(t) || isset(p) || other) act = "META"
+        else next
+      }
+    }
+  }
+  if (x == "L") { i = index(path, " -> "); if (i > 0) path = substr(path, 1, i - 1) }
+  sub(/\/$/, "", path)
+  if (path == "." || path == "") full = prefix
+  else if (prefix == "") full = path
+  else full = prefix "/" path
+  if (full == "") next
+
+  if (!shown) {
+    if (printed) { print ""; print "" > report }
+    print BLD hdr RST; print hdr > report
+    shown = 1; printed = 1
+  }
+  if (act == "DELETE") { col = RED; nd++ }
+  else if (act == "NEW") { col = GRN; nn++ }
+  else if (act == "MODIFY") { col = YEL; nm++ }
+  else if (act == "MKDIR") { col = CYN; no++ }
+  else if (act == "PERMS") { col = BLU; no++ }
+  else { col = MAG; no++ }
+  b = "[" act "]"
+  printf "  %s%-8s%s  %s\n", col, b, RST, full
+  printf "  %-8s  %s\n", b, full > report
+  printf "%s\t%s\t%s\n", act, root, full > machine
+}
+END {
+  if (nn + nm + nd + no > 0) {
+    s = sprintf("Summary: %d new, %d modified, %d deleted, %d dir/meta/perm updates.", nn, nm, nd, no)
+    print ""; print s
+    print "" > report; print s > report
+  }
+  printf "%d %d %d %d\n", nn, nm, nd, no > counts
+}
+AWK
+
+# format_rsync_preview <stream> <machine-out> <report-out> <counts-out>
+format_rsync_preview() {
+    : >"$2"
+    : >"$3"
+    awk -v color="$C_OUT" -v machine="$2" -v report="$3" -v counts="$4" "$AWK_PREVIEW" "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Section D: history storage, rotation & reference rewriting
+# ---------------------------------------------------------------------------
+
+list_entries() {
+    ENTRIES=()
+    local d
+    for d in "$HISTORY_DIR"/[0-9][0-9]_*; do
+        if [[ -d $d ]]; then ENTRIES+=("${d##*/}"); fi
+    done
+}
+
+# REF_OUT <- reference rewritten for a one-step ID shift.
+rewrite_ref() {
+    local ref=$1 id
+    REF_OUT=$ref
+    if [[ $ref == *" [PURGED]" ]]; then return 0; fi
+    if [[ ! $ref =~ ^([0-9][0-9])_(.+)$ ]]; then return 0; fi
+    id=$((10#${BASH_REMATCH[1]}))
+    if ((id == 1)); then
+        REF_OUT="$ref [PURGED]"
+    else
+        printf -v REF_OUT '%02d_%s' "$((id - 1))" "${BASH_REMATCH[2]}"
+    fi
+}
+
+rewrite_refs_in() {
+    local dir=$1 line in_hdr=0
+    local -a out=()
+    while IFS= read -r line; do
+        rewrite_ref "$line"
+        out+=("$REF_OUT")
+    done <"$dir/reverted_refs.list"
+    if ((${#out[@]})); then printf '%s\n' "${out[@]}" >"$dir/reverted_refs.list"; fi
+
+    if [[ -f $dir/changes.list ]]; then
+        out=()
+        while IFS= read -r line; do
+            if [[ $line == "Reverted Entries:" ]]; then
+                in_hdr=1
+            elif ((in_hdr)) && [[ -z $line ]]; then
+                in_hdr=0
+            elif ((in_hdr)) && [[ $line == "  "* ]]; then
+                rewrite_ref "${line#  }"
+                line="  $REF_OUT"
+            fi
+            out+=("$line")
+        done <"$dir/changes.list"
+        if ((${#out[@]})); then printf '%s\n' "${out[@]}" >"$dir/changes.list"; fi
+    fi
+}
+
+rotate_history() {
+    local e i suffix
+    for e in "$HISTORY_DIR"/01_*; do
+        if [[ -e $e ]]; then rm -rf -- "$e"; fi
+    done
+    list_entries
+    for e in "${ENTRIES[@]}"; do
+        i=$((10#${e%%_*}))
+        suffix=${e#??_}
+        if ((i >= 2)); then
+            mv -- "$HISTORY_DIR/$e" "$HISTORY_DIR/$(printf '%02d_%s' "$((i - 1))" "$suffix")"
+        fi
+    done
+    list_entries
+    for e in "${ENTRIES[@]}"; do
+        if [[ -f $HISTORY_DIR/$e/reverted_refs.list ]]; then rewrite_refs_in "$HISTORY_DIR/$e"; fi
+    done
+    ROTATED=1
+}
+
+history_is_full() {
+    list_entries
+    local n=${#ENTRIES[@]} last
+    if ((n == 0)); then return 1; fi
+    last=${ENTRIES[n - 1]}
+    ((n >= HISTORY_LIMIT || 10#${last%%_*} >= HISTORY_LIMIT))
+}
+
+# Sets NEW_ENTRY, NEW_ENTRY_NAME and ROTATED.
+allocate_next_history_dir() {
+    local action=$1 id=1 n ts
+    ROTATED=0
+    if history_is_full; then rotate_history; fi
+    list_entries
+    n=${#ENTRIES[@]}
+    if ((n > 0)); then
+        local last=${ENTRIES[n - 1]}
+        id=$((10#${last%%_*} + 1))
+    fi
+    ts=$(date +%Y-%m-%d_%H-%M-%S)
+    printf -v NEW_ENTRY_NAME '%02d_%s_%s' "$id" "$ts" "$action"
+    NEW_ENTRY="$HISTORY_DIR/$NEW_ENTRY_NAME"
+    mkdir -m 700 -- "$NEW_ENTRY"
+}
+
+meta_get() {
+    local line
+    META_VAL=""
+    if [[ ! -f $1/meta ]]; then return 0; fi
+    while IFS= read -r line; do
+        if [[ $line == "$2="* ]]; then META_VAL=${line#*=}; fi
+    done <"$1/meta"
+}
+
+meta_set() {
+    local dir=$1 key=$2 val=$3 line found=0
+    local -a out=()
+    if [[ -f $dir/meta ]]; then
+        while IFS= read -r line; do
+            if [[ $line == "$key="* ]]; then
+                out+=("$key=$val")
+                found=1
+            else
+                out+=("$line")
+            fi
+        done <"$dir/meta"
+    fi
+    if ((found == 0)); then out+=("$key=$val"); fi
+    printf '%s\n' "${out[@]}" >"$dir/meta.tmp"
+    mv -f -- "$dir/meta.tmp" "$dir/meta"
+}
+
+prepend_line() {
+    local file=$1 text=$2
+    local -a lines=()
+    if [[ -f $file ]]; then mapfile -t lines <"$file"; fi
+    {
+        printf '%s\n' "$text"
+        if ((${#lines[@]})); then printf '%s\n' "${lines[@]}"; fi
+    } >"$file.tmp"
+    mv -f -- "$file.tmp" "$file"
+}
+
+# ROOT_ABS <- the absolute root a history entry used for label home|backup.
+entry_root() {
+    ROOT_ABS=""
+    if [[ $2 != home && $2 != backup ]]; then
+        log_error "history entry ${1##*/} has an unknown root label '$2'"
+        return 1
+    fi
+    meta_get "$1" "root_$2"
+    ROOT_ABS=$META_VAL
+    if [[ -z $ROOT_ABS || $ROOT_ABS == / ]]; then
+        log_error "history entry ${1##*/} has no valid path for '$2'"
+        return 1
+    fi
+}
+
+# Copy one path into a snapshot directory. kind: full | shallow (dir only).
+snap_copy() {
+    local src=$1 dest_parent=$2 kind=$3
+    mkdir -p -- "$dest_parent" || return 1
+    if [[ $kind == shallow ]]; then
+        rsync -d -lptgoD -- "$src" "$dest_parent/" || return 1
+    else
+        rsync -a -- "$src" "$dest_parent/" || return 1
+    fi
+}
+
+# Put a snapshot copy back at root/path.
+restore_item() {
+    local root_abs=$1 path=$2 kind=$3 snaproot=$4
+    local src="$snaproot/$path" dest="$root_abs/$path" parent=$root_abs
+    if ! safe_rel "$path"; then
+        log_error "refusing unsafe history path: $path"
+        return 1
+    fi
+    if [[ $path == */* ]]; then parent="$root_abs/${path%/*}"; fi
+    if [[ ! -e $src && ! -L $src ]]; then
+        log_error "snapshot copy is missing: $path"
+        return 1
+    fi
+    if [[ -e $dest || -L $dest ]]; then
+        if [[ -d $src && ! -L $src && -d $dest && ! -L $dest ]]; then
+            : # merge into the existing directory
+        else
+            rm -rf -- "$dest" || return 1
+        fi
+    fi
+    mkdir -p -- "$parent" || return 1
+    if [[ $kind == shallow ]]; then
+        rsync -d -lptgoD -- "$src" "$parent/" || return 1
+    else
+        rsync -a -I -- "$src" "$parent/" || return 1
+    fi
+}
+
+# Undo everything one history entry changed. Returns 1 if anything failed.
+undo_entry() {
+    local entry=$1 ok=0 root path kind abs
+    if [[ -s $entry/created.list ]]; then
+        while IFS=$'\t' read -r root path; do
+            if ! safe_rel "$path" || ! entry_root "$entry" "$root"; then
+                ok=1
+                continue
+            fi
+            abs="$ROOT_ABS/$path"
+            if [[ -d $abs && ! -L $abs ]]; then
+                if ! rmdir -- "$abs" 2>/dev/null; then
+                    tilde "$abs"
+                    log_warn "left in place because it is not empty: $TILDE"
+                fi
+            elif [[ -e $abs || -L $abs ]]; then
+                rm -f -- "$abs" || ok=1
+            fi
+        done < <(LC_ALL=C sort -r -- "$entry/created.list")
+    fi
+    if [[ -s $entry/snapshot.list ]]; then
+        while IFS=$'\t' read -r root path kind; do
+            if ! entry_root "$entry" "$root"; then
+                ok=1
+                continue
+            fi
+            restore_item "$ROOT_ABS" "$path" "$kind" "$entry/snapshot/$root" || ok=1
+        done < <(LC_ALL=C sort -- "$entry/snapshot.list")
+    fi
+    return "$ok"
+}
+
+# Roll back a failed run/revert, record it in history, and exit 1.
+fail_and_rollback() {
+    local entry=$1 reason=$2 msg
+    trap '' INT TERM
+    log_error "$reason"
+    log_info "Undoing the changes made so far..."
+    if undo_entry "$entry"; then
+        meta_set "$entry" status failed-rolled-back
+        msg="$reason; all changes were automatically undone."
+    else
+        meta_set "$entry" status failed-rollback-incomplete
+        msg="automatic undo was incomplete; inspect this entry with 'dotfiles history'."
+    fi
+    meta_set "$entry" exit_reason "$reason"
+    prepend_line "$entry/changes.list" "STATUS: FAILED — $msg"
+    log_error "$msg"
+    exit 1
+}
+
+# append_diff <current> <new> <label> <out>; non-regular files are skipped.
+append_diff() {
+    local a=$1 b=$2 label=$3 out=$4 rc=0
+    if [[ -L $a || -L $b ]]; then return 0; fi
+    if [[ -e $a && ! -f $a ]] || [[ -e $b && ! -f $b ]]; then return 0; fi
+    if [[ ! -e $a && ! -e $b ]]; then return 0; fi
+    diff -uN --label "a/$label" --label "b/$label" -- "$a" "$b" >>"$out" || rc=$?
+    if ((rc >= 2)); then
+        log_error "diff failed for $label (exit $rc)"
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Section E: backup / restore
+# ---------------------------------------------------------------------------
+
+# Sets PAIR_SRC, PAIR_DST, PAIR_PREFIX for one DOTFILE_PATHS entry.
+make_pair() {
+    local src_root=$1 dst_root=$2 p=$3
+    if [[ -d $src_root/$p && ! -L $src_root/$p ]]; then
+        PAIR_SRC="$src_root/$p/"
+        PAIR_DST="$dst_root/$p/"
+        PAIR_PREFIX=$p
+    else
+        PAIR_SRC="$src_root/$p"
+        PAIR_DST="$dst_root/$p"
+        if [[ $p == */* ]]; then PAIR_PREFIX=${p%/*}; else PAIR_PREFIX=""; fi
+    fi
+}
+
+run_sync() {
+    local direction=$1 with_test=$2
+    local src_root dst_root root_label p i rc pat
+    validate_config
+    acquire_lock "$direction"
+
+    if ((with_test)); then
+        if [[ "${DOT_SYNC_IN_TEST:-}" == 1 ]]; then
+            if [[ "${DOT_SYNC_FAKE_SUITE:-}" == fail ]]; then
+                die "self-test suite failed; aborting before touching live files."
+            fi
+        else
+            log_header "Running the self-test suite before $direction..."
+            if ! run_tests; then die "self-test suite failed; aborting before touching live files."; fi
+            log_success "All self-tests passed."
+            printf '\n'
+        fi
+    elif ((!UNSECURE)); then
+        ask "It's always recommended to run $direction with --test. Would you still like to continue [y/N]? " || abort_declined
+        [[ $ASK_REPLY == [yY] ]] || abort_declined
+    fi
+
+    if [[ $direction == backup ]]; then
+        src_root=$HOME dst_root=$BACKUP_ROOT root_label=backup
+    else
+        src_root=$BACKUP_ROOT dst_root=$HOME root_label=home
+    fi
+
+    local -a P_SRC=() P_DST=() P_PREFIX=() P_LABEL=()
+    for p in "${NORM_PATHS[@]}"; do
+        if [[ ! -e $src_root/$p && ! -L $src_root/$p ]]; then
+            tilde "$src_root"
+            log_warn "skipping $p: not found in $TILDE"
+            continue
+        fi
+        make_pair "$src_root" "$dst_root" "$p"
+        P_SRC+=("$PAIR_SRC") P_DST+=("$PAIR_DST") P_PREFIX+=("$PAIR_PREFIX") P_LABEL+=("$p")
+    done
+    if ((${#P_SRC[@]} == 0)); then
+        log_info "Nothing to $direction: none of DOTFILE_PATHS exist on the source side."
+        exit 0
+    fi
+
+    local -a flags=(-a --checksum --mkpath --itemize-changes)
+    for pat in "${EXCLUDE_PATTERNS[@]}"; do flags+=("--exclude=$pat"); done
+    if [[ $direction == backup ]]; then flags+=(--delete); fi
+
+    RUN_TMP=$(mktemp -d)
+    trap cleanup_run EXIT
+    local stream="$RUN_TMP/stream" machine="$RUN_TMP/machine" report="$RUN_TMP/report"
+    local counts="$RUN_TMP/counts" errf="$RUN_TMP/err" sdisp ddisp
+    : >"$stream"
+
+    # Dry run.
+    for ((i = 0; i < ${#P_SRC[@]}; i++)); do
+        tilde "${P_SRC[i]%/}"
+        sdisp=$TILDE
+        tilde "${P_DST[i]%/}"
+        ddisp=$TILDE
+        printf '@@PAIR\t%s\t%s\t%s\t%s\t%s\n' "$root_label" "${P_PREFIX[i]}" "${P_LABEL[i]}" "$sdisp" "$ddisp" >>"$stream"
+        rc=0
+        rsync "${flags[@]}" --dry-run -- "${P_SRC[i]}" "${P_DST[i]}" >>"$stream" 2>"$errf" || rc=$?
+        if ((rc != 0 && rc != 24)); then
+            print_file "$errf" >&2
+            die "rsync dry run failed for ${P_LABEL[i]} (exit $rc); nothing was changed."
+        fi
+    done
+
+    # Permission rules that would change something are part of the preview.
+    local rule rp mode
+    local -a rule_paths=() rule_modes=()
+    if [[ $direction == restore ]] && ((${#PERMISSION_RULES[@]})); then
+        local rules_hdr=0
+        for rule in "${PERMISSION_RULES[@]}"; do
+            normalize_rel "${rule%%:::*}"
+            rp=$NORM mode=${rule##*:::}
+            rule_paths+=("$rp") rule_modes+=("$mode")
+            if [[ -e $HOME/$rp && ! -L $HOME/$rp && -z $(find "$HOME/$rp" -prune -perm "$mode" 2>/dev/null) ]]; then
+                if ((rules_hdr == 0)); then
+                    printf '@@PAIR\thome\t\tPERMISSION_RULES (applied after restore)\t\t\n' >>"$stream"
+                    rules_hdr=1
+                fi
+                if [[ -d $HOME/$rp ]]; then
+                    printf '.d...p..... %s\n' "$rp" >>"$stream"
+                else
+                    printf '.f...p..... %s\n' "$rp" >>"$stream"
+                fi
+            fi
+        done
+    fi
+
+    log_header "Preview: $direction"
+    format_rsync_preview "$stream" "$machine" "$report" "$counts"
+    local n_new n_mod n_del n_other
+    IFS=' ' read -r n_new n_mod n_del n_other <"$counts"
+    if ((n_new + n_mod + n_del + n_other == 0)); then
+        log_success "Already in sync."
+        exit 0
+    fi
+    printf '\n'
+
+    local summary
+    tilde "$dst_root"
+    if [[ $direction == backup ]]; then
+        summary="$n_new new, $n_mod modified, $n_del deletions, $n_other other updates in $TILDE"
+    else
+        summary="$n_new new, $n_mod modified, $n_other other updates in $TILDE; nothing is deleted"
+    fi
+    confirm_execution "$direction" "$summary"
+
+    # Record history before touching anything.
+    allocate_next_history_dir "$direction"
+    local entry=$NEW_ENTRY
+    meta_set "$entry" action "$direction"
+    meta_set "$entry" started "$(date '+%Y-%m-%d %H:%M:%S')"
+    meta_set "$entry" status running
+    meta_set "$entry" root_home "$HOME"
+    meta_set "$entry" root_backup "$BACKUP_ROOT"
+    mv -f -- "$report" "$entry/changes.list"
+    take_snapshot "$entry" "$root_label" "$dst_root" "$machine"
+    write_sync_diff "$entry" "$root_label" "$src_root" "$dst_root" "$machine"
+
+    # Live run.
+    local -a vanished=()
+    declare -A vanished_seen=()
+    local line v
+    INTERRUPTED=0
+    trap 'INTERRUPTED=1' INT TERM
+    log_info "Running $direction..."
+    for ((i = 0; i < ${#P_SRC[@]}; i++)); do
+        rc=0
+        rsync "${flags[@]}" -- "${P_SRC[i]}" "${P_DST[i]}" >/dev/null 2>"$errf" || rc=$?
+        if ((INTERRUPTED)); then
+            fail_and_rollback "$entry" "interrupted during ${P_LABEL[i]}"
+        fi
+        if ((rc == 24)); then
+            while IFS= read -r line; do
+                if [[ $line == *"file has vanished: "* ]]; then
+                    v=${line#*file has vanished: \"}
+                    v=${v%\"*}
+                    if [[ -z ${vanished_seen[$v]:-} ]]; then
+                        vanished_seen[$v]=1
+                        vanished+=("$v")
+                    fi
+                fi
+            done <"$errf"
+            log_warn "some source files vanished during transfer of ${P_LABEL[i]} (rsync exit 24)."
+        elif ((rc != 0)); then
+            print_file "$errf" >&2
+            fail_and_rollback "$entry" "rsync exited $rc on ${P_LABEL[i]}"
+        fi
+    done
+
+    if [[ $direction == restore ]]; then
+        for ((i = 0; i < ${#rule_paths[@]}; i++)); do
+            rp=${rule_paths[i]}
+            if [[ ! -e $HOME/$rp ]]; then
+                log_warn "PERMISSION_RULES: ~/$rp does not exist; skipped."
+                continue
+            fi
+            if ! chmod "${rule_modes[i]}" -- "$HOME/$rp"; then
+                fail_and_rollback "$entry" "PERMISSION_RULES: chmod ${rule_modes[i]} ~/$rp failed"
+            fi
+        done
+    fi
+    trap - INT TERM
+
+    if ((${#vanished[@]})); then
+        meta_set "$entry" warnings "${#vanished[@]}"
+        {
+            printf '\nWARNING: %d source file(s) vanished during transfer:\n' "${#vanished[@]}"
+            for v in "${vanished[@]}"; do
+                tilde "$v"
+                printf '  %s\n' "$TILDE"
+            done
+        } >>"$entry/changes.list"
+        for v in "${vanished[@]}"; do
+            tilde "$v"
+            log_warn "vanished: $TILDE"
+        done
+    fi
+    meta_set "$entry" status ok
+    log_success "${direction^} complete. History entry: $NEW_ENTRY_NAME"
+}
+
+print_file() {
+    local line
+    while IFS= read -r line; do printf '%s\n' "$line"; done <"$1"
+}
+
+# Snapshot every destination path the run will delete or change.
+take_snapshot() {
+    local entry=$1 root_label=$2 dst_root=$3 machine=$4
+    local act root path kind abs anc
+    local -a cands=()
+    declare -A full_dirs=() seen=()
+    : >"$entry/snapshot.list"
+    : >"$entry/created.list"
+    mkdir -p -- "$entry/snapshot/$root_label"
+
+    while IFS=$'\t' read -r act root path; do
+        case $act in
+        NEW | MKDIR) printf '%s\t%s\n' "$root" "$path" >>"$entry/created.list" ;;
+        DELETE | MODIFY | META | PERMS) cands+=("$path"$'\t'"$act") ;;
+        esac
+    done <"$machine"
+    if ((${#cands[@]} == 0)); then return 0; fi
+
+    while IFS=$'\t' read -r path act; do
+        if [[ -n ${seen[$path]:-} ]]; then continue; fi
+        seen[$path]=1
+        abs="$dst_root/$path"
+        if [[ ! -e $abs && ! -L $abs ]]; then continue; fi
+        anc=$path
+        local covered=0
+        while [[ $anc == */* ]]; do
+            anc=${anc%/*}
+            if [[ -n ${full_dirs[$anc]:-} ]]; then
+                covered=1
+                break
+            fi
+        done
+        if ((covered)); then continue; fi
+        kind=full
+        if [[ -d $abs && ! -L $abs ]]; then
+            if [[ $act == DELETE ]]; then full_dirs[$path]=1; else kind=shallow; fi
+        fi
+        local parent="$entry/snapshot/$root_label"
+        if [[ $path == */* ]]; then parent+="/${path%/*}"; fi
+        snap_copy "$abs" "$parent" "$kind" || die "could not snapshot $path; nothing was changed."
+        printf '%s\t%s\t%s\n' "$root_label" "$path" "$kind" >>"$entry/snapshot.list"
+    done < <(printf '%s\n' "${cands[@]}" | LC_ALL=C sort)
+}
+
+write_sync_diff() {
+    local entry=$1 root_label=$2 src_root=$3 dst_root=$4 machine=$5 act root path
+    : >"$entry/changes.diff"
+    while IFS=$'\t' read -r act root path; do
+        case $act in
+        NEW | MODIFY | DELETE)
+            append_diff "$dst_root/$path" "$src_root/$path" "$root_label/$path" "$entry/changes.diff" ||
+                die "could not record changes.diff; nothing was changed."
+            ;;
+        esac
+    done <"$machine"
+}
+
+# ---------------------------------------------------------------------------
+# Section F: history browser & stacked revert
+# ---------------------------------------------------------------------------
+
+cmd_history() {
+    validate_config
+    list_entries
+    local n=${#ENTRIES[@]} i name status display kb
+    if ((n == 0)); then
+        log_info "No history yet."
+        exit 0
+    fi
+    local -a lines=()
+    for ((i = n - 1; i >= 0; i--)); do
+        name=${ENTRIES[i]}
+        meta_get "$HISTORY_DIR/$name" status
+        status=$META_VAL
+        display=${name//_/ }
+        case $status in
+        failed-rolled-back) display+="  [FAILED]" ;;
+        failed-rollback-incomplete) display+="  [FAILED: UNDO INCOMPLETE]" ;;
+        running) display+="  [INTERRUPTED]" ;;
+        esac
+        lines+=("$name"$'\t'"$display")
+    done
+    kb=0
+    IFS=$'\t' read -r kb _ < <(du -sk -- "$HISTORY_DIR") || true
+    human_kib "${kb:-0}"
+    local header self_q selection rc=0
+    header="dotfiles history: $n/$HISTORY_LIMIT entries · $HUMAN · Tab: select · Enter: revert · Ctrl-D: diff · Ctrl-L: changes"
+    header+=$'\n'"Oldest entry is dropped and IDs renumber after $HISTORY_LIMIT runs."
+    self_q=$(printf '%q' "$SELF")
+    selection=$(printf '%s\n' "${lines[@]}" | SHELL=$BASH fzf --multi --ansi \
+        --delimiter=$'\t' --with-nth=2 --header="$header" --layout=reverse \
+        --preview="$self_q __show list {1}" --preview-window='right:60%' \
+        --bind="ctrl-d:execute($self_q __show diffpage {1})" \
+        --bind="ctrl-l:execute($self_q __show listpage {1})" \
+        --bind="ctrl-r:accept") || rc=$?
+    if ((rc != 0)) || [[ -z $selection ]]; then
+        log_info "Nothing selected."
+        exit 0
+    fi
+    local -a names=()
+    local line
+    while IFS= read -r line; do
+        if [[ -n $line ]]; then names+=("${line%%$'\t'*}"); fi
+    done <<<"$selection"
+    do_revert "${names[@]}"
+}
+
+cmd_show() {
+    local what=${1:-} name=${2:-} dir file
+    name=${name%%[[:space:]]*}
+    if [[ ! $name =~ ^[0-9][0-9]_[A-Za-z0-9_-]+$ ]]; then exit 2; fi
+    dir="$HISTORY_DIR/$name"
+    case $what in
+    list | listpage) file="$dir/changes.list" ;;
+    diffpage) file="$dir/changes.diff" ;;
+    *) exit 2 ;;
+    esac
+    if [[ ! -s $file ]]; then
+        if [[ $what == list ]]; then
+            printf '(nothing recorded)\n'
+        else
+            printf '(nothing recorded)\n' | "$BAT_CMD" --style=plain --paging=always
+        fi
+        return 0
+    fi
+    case $what in
+    list) "$BAT_CMD" --color=always --style=plain --paging=never -- "$file" ;;
+    listpage) "$BAT_CMD" --style=plain --paging=always -- "$file" ;;
+    diffpage) "$BAT_CMD" --style=plain --paging=always -l diff -- "$file" ;;
+    esac
+}
+
+do_revert() {
+    if (($# == 0)); then
+        log_info "Nothing selected."
+        exit 0
+    fi
+    acquire_lock revert
+    local name dir i root path kind c R line
+    declare -A SEL=()
+    for name in "$@"; do
+        if [[ ! $name =~ ^[0-9][0-9]_[A-Za-z0-9_-]+$ || ! -d $HISTORY_DIR/$name ]]; then
+            die "no such history entry: $name"
+        fi
+        meta_get "$HISTORY_DIR/$name" status
+        if [[ $META_VAL == failed-rolled-back ]]; then
+            log_warn "skipping $name: it failed and was already undone automatically."
+            continue
+        fi
+        SEL[$name]=1
+    done
+    if ((${#SEL[@]} == 0)); then
+        log_info "Nothing to revert."
+        exit 0
+    fi
+
+    # Walk all entries newest -> oldest. Unselected entries seen so far are
+    # "later" than the next selected one, so their paths are conflicts.
+    list_entries
+    declare -A LATER=()
+    local -a order=() plan=()
+    for ((i = ${#ENTRIES[@]} - 1; i >= 0; i--)); do
+        name=${ENTRIES[i]}
+        dir="$HISTORY_DIR/$name"
+        if [[ -n ${SEL[$name]:-} ]]; then
+            order+=("$name")
+            if [[ -s $dir/created.list ]]; then
+                while IFS=$'\t' read -r root path; do
+                    entry_root "$dir" "$root" || exit 1
+                    R=$ROOT_ABS
+                    c=${LATER["$R/$path"]:--}
+                    plan+=("$name"$'\t'REMOVE$'\t'"$root"$'\t'"$R"$'\t'"$path"$'\t'-$'\t'"$c")
+                done < <(LC_ALL=C sort -r -- "$dir/created.list")
+            fi
+            if [[ -s $dir/snapshot.list ]]; then
+                while IFS=$'\t' read -r root path kind; do
+                    entry_root "$dir" "$root" || exit 1
+                    R=$ROOT_ABS
+                    c=${LATER["$R/$path"]:--}
+                    plan+=("$name"$'\t'RESTORE$'\t'"$root"$'\t'"$R"$'\t'"$path"$'\t'"$kind"$'\t'"$c")
+                done < <(LC_ALL=C sort -- "$dir/snapshot.list")
+            fi
+        else
+            meta_get "$dir" status
+            if [[ $META_VAL == failed-rolled-back ]]; then continue; fi
+            local f
+            for f in created.list snapshot.list; do
+                if [[ ! -s $dir/$f ]]; then continue; fi
+                while IFS=$'\t' read -r root path _; do
+                    if entry_root "$dir" "$root" 2>/dev/null; then LATER["$ROOT_ABS/$path"]=$name; fi
+                done <"$dir/$f"
+            done
+        fi
+    done
+    if ((${#plan[@]} == 0)); then
+        log_info "The selected entries recorded no changes; nothing to revert."
+        exit 0
+    fi
+
+    # Preview.
+    RUN_TMP=$(mktemp -d)
+    trap cleanup_run EXIT
+    local report="$RUN_TMP/report" cur="" e act n_restore=0 n_remove=0 n_conf=0
+    local touches_home=0 touches_backup=0 col badge
+    : >"$report"
+    log_header "Preview: revert"
+    for line in "${plan[@]}"; do
+        IFS=$'\t' read -r e act root R path kind c <<<"$line"
+        if [[ $e != "$cur" ]]; then
+            if [[ -n $cur ]]; then
+                printf '\n'
+                printf '\n' >>"$report"
+            fi
+            log_header "── Reverting ${e//_/ }"
+            printf '── Reverting %s\n' "${e//_/ }" >>"$report"
+            cur=$e
+        fi
+        if [[ $root == backup ]]; then touches_backup=1; else touches_home=1; fi
+        if [[ $act == REMOVE ]]; then
+            n_remove=$((n_remove + 1))
+            badge="[REMOVE]" col=31
+        else
+            n_restore=$((n_restore + 1))
+            badge="[RESTORE]" col=32
+        fi
+        if ((C_OUT)); then
+            printf '  \033[%sm%-10s\033[0m %s: %s\n' "$col" "$badge" "$root" "$path"
+        else
+            printf '  %-10s %s: %s\n' "$badge" "$root" "$path"
+        fi
+        printf '  %-10s %s: %s\n' "$badge" "$root" "$path" >>"$report"
+        if [[ $c != - ]]; then
+            n_conf=$((n_conf + 1))
+            if ((C_OUT)); then
+                printf '  \033[35m%-10s\033[0m %s: %s  (later change in %s will be overwritten)\n' "[CONFLICT]" "$root" "$path" "$c"
+            else
+                printf '  %-10s %s: %s  (later change in %s will be overwritten)\n' "[CONFLICT]" "$root" "$path" "$c"
+            fi
+            printf '  %-10s %s: %s  (later change in %s will be overwritten)\n' "[CONFLICT]" "$root" "$path" "$c" >>"$report"
+        fi
+    done
+    local s="Summary: $n_restore restored, $n_remove removed, $n_conf conflicts."
+    printf '\n%s\n\n' "$s"
+    printf '\n%s\n' "$s" >>"$report"
+
+    local sides=""
+    if ((touches_home)); then sides="~"; fi
+    if ((touches_backup)); then
+        tilde "$BACKUP_ROOT"
+        sides+="${sides:+ and }$TILDE"
+    fi
+    confirm_execution revert "$n_restore restores, $n_remove deletions, $n_conf conflicts in $sides"
+
+    # Protect the selected entries from rotation by working from copies.
+    declare -A SRC=()
+    if history_is_full; then
+        local work="$HISTORY_DIR/.work-$$"
+        mkdir -m 700 -- "$work"
+        for name in "${order[@]}"; do
+            rsync -a -- "$HISTORY_DIR/$name" "$work/" || die "could not prepare revert; nothing was changed."
+            SRC[$name]="$work/$name"
+        done
+    else
+        for name in "${order[@]}"; do SRC[$name]="$HISTORY_DIR/$name"; done
+    fi
+
+    allocate_next_history_dir revert
+    local re=$NEW_ENTRY
+    meta_set "$re" action revert
+    meta_set "$re" started "$(date '+%Y-%m-%d %H:%M:%S')"
+    meta_set "$re" status running
+    meta_set "$re" root_home "$HOME"
+    meta_set "$re" root_backup "$BACKUP_ROOT"
+
+    {
+        printf 'Reverted Entries:\n'
+        for name in "${order[@]}"; do printf '  %s\n' "$name"; done
+        printf '\n'
+        print_file "$report"
+    } >"$re/changes.list"
+    : >"$re/reverted_refs.list"
+    for name in "${order[@]}"; do
+        REF_OUT=$name
+        if ((ROTATED)); then rewrite_ref "$name"; fi
+        printf '%s\n' "$REF_OUT" >>"$re/reverted_refs.list"
+    done
+    # Names were captured before rotation; keep the header consistent.
+    if ((ROTATED)); then
+        local -a hdr_lines=()
+        mapfile -t hdr_lines <"$re/changes.list"
+        local in_hdr=0 k
+        for ((k = 0; k < ${#hdr_lines[@]}; k++)); do
+            if [[ ${hdr_lines[k]} == "Reverted Entries:" ]]; then
+                in_hdr=1
+            elif ((in_hdr)) && [[ -z ${hdr_lines[k]} ]]; then
+                break
+            elif ((in_hdr)); then
+                rewrite_ref "${hdr_lines[k]#  }"
+                hdr_lines[k]="  $REF_OUT"
+            fi
+        done
+        printf '%s\n' "${hdr_lines[@]}" >"$re/changes.list"
+    fi
+
+    capture_revert_state "$re" "${plan[@]}"
+
+    # Apply, newest first.
+    INTERRUPTED=0
+    trap 'INTERRUPTED=1' INT TERM
+    log_info "Reverting..."
+    for name in "${order[@]}"; do
+        if ! undo_entry "${SRC[$name]}"; then
+            fail_and_rollback "$re" "could not fully revert $name"
+        fi
+        if ((INTERRUPTED)); then fail_and_rollback "$re" "interrupted while reverting $name"; fi
+    done
+    trap - INT TERM
+    meta_set "$re" status ok
+    if [[ -n ${work:-} ]]; then rm -rf -- "$work"; fi
+    log_success "Revert complete. History entry: $NEW_ENTRY_NAME"
+
+    if ((touches_backup)); then
+        printf '\n'
+        log_warn "this revert changed your backup folder ($BACKUP_ROOT), not the files on this machine. Your files in ~ are unchanged.
+To apply the reverted state to this machine, run: dotfiles restore"
+    fi
+}
+
+# Snapshot the current state of every path a revert will touch, so the revert
+# itself can be reverted (and rolled back if it fails).
+capture_revert_state() {
+    local re=$1
+    shift
+    local line e act root R path kind c abs k entry_dir
+    declare -A CAP=() CREATED=() FULL=()
+    : >"$re/snapshot.list"
+    : >"$re/created.list"
+    : >"$re/changes.diff"
+
+    for line in "$@"; do
+        IFS=$'\t' read -r e act root R path kind c <<<"$line"
+        abs="$R/$path"
+        entry_dir=${SRC[$e]}
+        if [[ $act == REMOVE ]]; then
+            if [[ ! -e $abs && ! -L $abs ]]; then continue; fi
+            if [[ -d $abs && ! -L $abs ]]; then k=shallow; else k=full; fi
+            append_diff "$abs" "$re/.none" "$root/$path" "$re/changes.diff" || die "could not record changes.diff; nothing was changed."
+        else
+            k=$kind
+            append_diff "$abs" "$entry_dir/snapshot/$root/$path" "$root/$path" "$re/changes.diff" ||
+                die "could not record changes.diff; nothing was changed."
+            # Paths the snapshot will recreate count as created by this revert.
+            local snapsrc="$entry_dir/snapshot/$root/$path" d rel
+            if [[ $kind == full && -d $snapsrc && ! -L $snapsrc ]]; then
+                while IFS= read -r d; do
+                    rel=${d#"$entry_dir/snapshot/$root/"}
+                    if [[ ! -e $R/$rel && ! -L $R/$rel ]]; then CREATED["$root"$'\t'"$rel"]=1; fi
+                done < <(find "$snapsrc")
+            elif [[ ! -e $abs && ! -L $abs ]]; then
+                CREATED["$root"$'\t'"$path"]=1
+            fi
+        fi
+        if [[ ! -e $abs && ! -L $abs ]]; then continue; fi
+        if [[ -z ${CAP[$abs]:-} || $k == full ]]; then CAP[$abs]="$root"$'\t'"$R"$'\t'"$path"$'\t'"$k"; fi
+    done
+
+    local key anc covered parent
+    if ((${#CAP[@]})); then
+        while IFS= read -r key; do
+            IFS=$'\t' read -r root R path k <<<"${CAP[$key]}"
+            anc=$key covered=0
+            while [[ $anc == */* ]]; do
+                anc=${anc%/*}
+                if [[ -z $anc ]]; then break; fi
+                if [[ -n ${FULL[$anc]:-} ]]; then
+                    covered=1
+                    break
+                fi
+            done
+            if ((covered)); then continue; fi
+            if [[ $k == full && -d $key && ! -L $key ]]; then FULL[$key]=1; fi
+            parent="$re/snapshot/$root"
+            if [[ $path == */* ]]; then parent+="/${path%/*}"; fi
+            snap_copy "$key" "$parent" "$k" || die "could not snapshot $path; nothing was changed."
+            printf '%s\t%s\t%s\n' "$root" "$path" "$k" >>"$re/snapshot.list"
+        done < <(printf '%s\n' "${!CAP[@]}" | LC_ALL=C sort)
+    fi
+    if ((${#CREATED[@]})); then
+        printf '%s\n' "${!CREATED[@]}" | LC_ALL=C sort >"$re/created.list"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Section G: self-test suite
+# ---------------------------------------------------------------------------
+
+run_tests() { (_test_suite); }
+
+t_ok() {
+    T_PASS=$((T_PASS + 1))
+    _paint "$C_OUT" 32 "  PASS  $1"
+}
+t_bad() {
+    T_FAIL=$((T_FAIL + 1))
+    _paint "$C_OUT" 31 "  FAIL  $1"
+    if [[ -n ${2:-} ]]; then
+        local l
+        while IFS= read -r l; do printf '          | %s\n' "$l"; done <<<"$2"
+    fi
+}
+check() {
+    local desc=$1
+    shift
+    if "$@"; then t_ok "$desc"; else t_bad "$desc" "${T_OUT:-}"; fi
+}
+has() { [[ $1 == *"$2"* ]]; }
+lacks() { [[ $1 != *"$2"* ]]; }
+same_tree() { diff -r -- "$1" "$2" >/dev/null 2>&1; }
+mode_is() { [[ -n $(find "$1" -prune -perm "$2" 2>/dev/null) ]]; }
+rc_is() { [[ $T_RC == "$1" ]]; }
+# file_has <file> <glob>: some line of the file matches the glob pattern.
+file_has() {
+    local l
+    if [[ ! -f $1 ]]; then return 1; fi
+    while IFS= read -r l; do
+        if [[ $l == $2 ]]; then return 0; fi
+    done <"$1"
+    return 1
+}
+is_absent() { [[ ! -e $1 && ! -L $1 ]]; }
+
+# ds <stdin-text|-> args...  runs this script in the sandbox; sets T_OUT/T_RC.
+ds() {
+    local input=$1
+    shift
+    local in="$TEST_TMP/stdin"
+    if [[ $input == - ]]; then in=/dev/null; else printf '%b' "$input" >"$in"; fi
+    T_RC=0
+    T_OUT=$(env DOT_SYNC_IN_TEST=1 DOT_SYNC_TEST_CONFIG="$T_CONF" HOME="$T_HOME" \
+        XDG_STATE_HOME= PATH="$T_PATH" "${T_ENV[@]}" "$BASH" "$SELF" "$@" <"$in" 2>&1) || T_RC=$?
+    if [[ $T_OUT == *"error on line"* || $T_OUT == *"$SELF: line "* ]]; then T_INTERNAL+="dotfiles $*:"$'\n'"$T_OUT"$'\n'; fi
+}
+
+entry() { # EN <- name of history entry with ID $1
+    local d
+    EN=""
+    for d in "$T_HIST/$1"_*; do
+        if [[ -d $d ]]; then EN=${d##*/}; fi
+    done
+}
+
+write_conf() {
+    {
+        printf 'BACKUP_ROOT=%q\n' "$T_BACKUP"
+        printf 'HISTORY_DIR=%q\n' "$T_HIST"
+        printf 'DOTFILE_PATHS=(".config/app" ".config/tool" ".profile")\n'
+        printf 'EXCLUDE_PATTERNS=("*.log" "*.sqlite*" "Cache/" ".git/")\n'
+        printf 'PERMISSION_RULES=(".config/tool/secret:::600")\n'
+        local extra
+        for extra in "$@"; do printf '%s\n' "$extra"; done
+    } >"$T_CONF"
+}
+
+_test_suite() {
+    TEST_TMP=$(mktemp -d)
+    trap 'rm -rf "$TEST_TMP"' EXIT
+    T_PASS=0 T_FAIL=0
+    T_HOME="$TEST_TMP/home" T_BACKUP="$TEST_TMP/backups/dotfiles" T_HIST="$TEST_TMP/state/history"
+    T_CONF="$TEST_TMP/config.sh" T_PATH=$PATH
+    T_ENV=()
+    T_INTERNAL=""
+    local f out
+
+    log_header "Unit tests"
+
+    local rule=".ssh/config:::600"
+    check "PERMISSION_RULES parsing (path:::mode)" [ "${rule%%:::*}|${rule##*:::}" = ".ssh/config|600" ]
+    local nm="01_2026-11-24_14-05-09_backup"
+    check "underscore-to-space display mapping" [ "${nm//_/ }" = "01 2026-11-24 14-05-09 backup" ]
+
+    normalize_rel ".config//nvim///"
+    check "path normalization strips extra slashes" [ "$NORM" = ".config/nvim" ]
+    mkdir -p "$TEST_TMP/u/src/.config/d"
+    : >"$TEST_TMP/u/src/.bashrc"
+    make_pair "$TEST_TMP/u/src" "$TEST_TMP/u/dst" ".config/d"
+    check "directory pairs get a trailing slash" [ "$PAIR_SRC|$PAIR_DST|$PAIR_PREFIX" = "$TEST_TMP/u/src/.config/d/|$TEST_TMP/u/dst/.config/d/|.config/d" ]
+    make_pair "$TEST_TMP/u/src" "$TEST_TMP/u/dst" ".bashrc"
+    check "single-file pairs get no trailing slash" [ "$PAIR_SRC|$PAIR_DST|$PAIR_PREFIX" = "$TEST_TMP/u/src/.bashrc|$TEST_TMP/u/dst/.bashrc|" ]
+    check "safe_rel rejects '..' and absolute paths" eval '! safe_rel ../x && ! safe_rel /etc && ! safe_rel a/../b && safe_rel .config/x'
+
+    {
+        printf '@@PAIR\tbackup\t.config/x\t.config/x\t~/.config/x\t~/B/.config/x\n'
+        printf '*deleting   old.txt\n'
+        printf '>f+++++++++ new.txt\n'
+        printf 'cd+++++++++ newdir/\n'
+        printf '>fc........ mod.txt\n'
+        printf '.f...p..... perm.txt\n'
+        printf '.f..t...... touched.txt\n'
+        printf '.d..t...... ./\n'
+        printf 'cL+++++++++ link -> target\n'
+        printf 'created directory /somewhere\n'
+        printf '@@PAIR\tbackup\t\t.profile\t~/.profile\t~/B/.profile\n'
+        printf '>fc........ .profile\n'
+    } >"$TEST_TMP/stream"
+    out=$(C_OUT=0 format_rsync_preview "$TEST_TMP/stream" "$TEST_TMP/m" "$TEST_TMP/r" "$TEST_TMP/c")
+    local expect_m
+    expect_m=$(printf '%s\tbackup\t%s\n' DELETE .config/x/old.txt NEW .config/x/new.txt \
+        MKDIR .config/x/newdir MODIFY .config/x/mod.txt PERMS .config/x/perm.txt \
+        META .config/x/touched.txt NEW .config/x/link MODIFY .profile)
+    T_OUT=$(<"$TEST_TMP/m")
+    check "formatter: machine list (badges, prefixes, symlinks, hidden dir times)" [ "$T_OUT" = "$expect_m" ]
+    T_OUT=$out
+    check "formatter: footer summary" has "$out" "Summary: 2 new, 2 modified, 1 deleted, 3 dir/meta/perm updates."
+    check "formatter: per-pair header shows direction" has "$out" "── .config/x   ~/.config/x → ~/B/.config/x"
+    check "formatter: human badges" eval 'has "$out" "[DELETE]  .config/x/old.txt" && has "$out" "[PERMS]   .config/x/perm.txt"'
+    T_OUT=$(<"$TEST_TMP/c")
+    check "formatter: counts file" [ "$T_OUT" = "2 2 1 3" ]
+    printf '@@PAIR\tbackup\tx\tx\ta\tb\n.d..t...... ./\n' >"$TEST_TMP/stream"
+    C_OUT=0 format_rsync_preview "$TEST_TMP/stream" "$TEST_TMP/m" "$TEST_TMP/r" "$TEST_TMP/c" >/dev/null
+    T_OUT=$(<"$TEST_TMP/c")
+    check "formatter: timestamp-only directory changes count as in sync" [ "$T_OUT" = "0 0 0 0" ]
+
+    # Rotation & reference rewriting.
+    (
+        HISTORY_DIR="$TEST_TMP/rot"
+        mkdir -p "$HISTORY_DIR"
+        allocate_next_history_dir backup
+        [[ $NEW_ENTRY_NAME == 01_*_backup ]] || exit 11
+        allocate_next_history_dir backup
+        [[ $NEW_ENTRY_NAME == 02_* ]] || exit 12
+        rm -rf "${HISTORY_DIR:?}"/*
+        for ((i = 1; i <= 99; i++)); do mkdir "$HISTORY_DIR/$(printf '%02d' "$i")_2026-01-01_00-00-$(printf '%02d' $((i % 60)))_x$i"; done
+        r="$HISTORY_DIR/50_2026-01-01_00-00-50_x50"
+        printf '%s\n' "01_2026-01-01_00-00-01_x1" "10_2026-01-01_00-00-10_x10" "05_old [PURGED]" >"$r/reverted_refs.list"
+        printf 'Reverted Entries:\n  01_2026-01-01_00-00-01_x1\n  10_2026-01-01_00-00-10_x10\n  05_old [PURGED]\n\n  [RESTORE] 10_keep\n' >"$r/changes.list"
+        allocate_next_history_dir revert
+        list_entries
+        [[ ${#ENTRIES[@]} == 99 ]] || exit 13
+        [[ $NEW_ENTRY_NAME == 99_*_revert ]] || exit 14
+        [[ -d $HISTORY_DIR/01_2026-01-01_00-00-02_x2 && ! -e $HISTORY_DIR/01_2026-01-01_00-00-01_x1 ]] || exit 15
+        r="$HISTORY_DIR/49_2026-01-01_00-00-50_x50"
+        mapfile -t refs <"$r/reverted_refs.list"
+        [[ ${refs[0]} == "01_2026-01-01_00-00-01_x1 [PURGED]" && ${refs[1]} == "09_2026-01-01_00-00-10_x10" && ${refs[2]} == "05_old [PURGED]" ]] || exit 16
+        mapfile -t cl <"$r/changes.list"
+        [[ ${cl[1]} == "  01_2026-01-01_00-00-01_x1 [PURGED]" && ${cl[2]} == "  09_2026-01-01_00-00-10_x10" && ${cl[3]} == "  05_old [PURGED]" && ${cl[5]} == "  [RESTORE] 10_keep" ]] || exit 17
+    ) >/dev/null 2>&1 && rc=0 || rc=$?
+    T_OUT="rotation subtest failed at step $rc"
+    check "history IDs 01-99, rollover shift, reference decrement/[PURGED]" [ "$rc" = 0 ]
+
+    printf '\n'
+    log_header "Guardrail tests"
+
+    mkdir -p "$T_HOME/.config/app/lua" "$T_HOME/.config/tool"
+    printf 'init v1\n' >"$T_HOME/.config/app/init.lua"
+    printf 'mod v1\n' >"$T_HOME/.config/app/lua/mod.lua"
+    printf '#!/bin/sh\n' >"$T_HOME/.config/app/run.sh"
+    chmod 755 "$T_HOME/.config/app/run.sh"
+    printf 'noise\n' >"$T_HOME/.config/app/debug.log"
+    printf 'conf v1\n' >"$T_HOME/.config/tool/conf"
+    printf 'token\n' >"$T_HOME/.config/tool/secret"
+    chmod 644 "$T_HOME/.config/tool/secret"
+    printf 'export X=1\n' >"$T_HOME/.profile"
+
+    local bad
+    for bad in 'BACKUP_ROOT=/' 'BACKUP_ROOT="$HOME"' 'BACKUP_ROOT=""' 'HISTORY_DIR=/' \
+        'HISTORY_DIR="$BACKUP_ROOT/history"' 'BACKUP_ROOT="$HOME/.config/app/bk"' 'BACKUP_ROOT=relative/path' \
+        'DOTFILE_PATHS=("/etc")' 'DOTFILE_PATHS=("../x")' 'DOTFILE_PATHS=(".config/app" ".config/app/lua")' \
+        'DOTFILE_PATHS=(".config/app" ".config/app/")' 'PERMISSION_RULES=(".ssh:::9x9")'; do
+        write_conf "$bad"
+        ds 'y\ny\nbackup\n' backup
+        check "rejects unsafe config: $bad" eval 'rc_is 1 && has "$T_OUT" "unsafe" && is_absent "$T_BACKUP/.config"'
+    done
+    rm -rf "$T_BACKUP" "$T_HIST"
+    write_conf
+
+    mkdir -p "$TEST_TMP/bin"
+    for f in rsync awk diff find flock "${COREUTILS_CMDS[@]}" bat batcat; do
+        if command -v "$f" >/dev/null 2>&1; then ln -s "$(command -v "$f")" "$TEST_TMP/bin/$f"; fi
+    done
+    T_PATH="$TEST_TMP/bin"
+    ds - backup
+    T_PATH=$PATH
+    check "reports missing dependencies with install instructions" eval 'rc_is 1 && has "$T_OUT" "not installed: fzf" && has "$T_OUT" "sudo pacman" && has "$T_OUT" "sudo dnf"'
+
+    ds 'n\n' backup
+    check "without --test: recommends --test and aborts on 'n'" eval 'rc_is 0 && has "$T_OUT" "always recommended to run backup with --test" && is_absent "$T_BACKUP/.config"'
+    ds - backup
+    check "EOF on stdin aborts without changes" eval 'rc_is 0 && is_absent "$T_BACKUP/.config"'
+    T_ENV=(DOT_SYNC_FAKE_SUITE=fail)
+    ds 'y\nbackup\n' backup --test
+    check "backup --test aborts when the self-test suite fails" eval 'rc_is 1 && has "$T_OUT" "self-test suite failed" && is_absent "$T_BACKUP/.config"'
+    ds 'y\nrestore\n' restore --test
+    check "restore --test aborts when the self-test suite fails" eval 'rc_is 1 && has "$T_OUT" "self-test suite failed"'
+    T_ENV=()
+    ds 'y\nnope\n' backup --test
+    check "second confirmation requires typing the action name" eval 'rc_is 0 && lacks "$T_OUT" "always recommended" && has "$T_OUT" "[NEW]" && has "$T_OUT" "Aborted" && is_absent "$T_BACKUP/.config"'
+    ds 'n\n' backup --test
+    check "first confirmation aborts on 'n'" eval 'rc_is 0 && is_absent "$T_BACKUP/.config"'
+    ds - frobnicate
+    check "unknown subcommand is a usage error (exit 2)" rc_is 2
+    ds - history --test
+    check "--test on history is a usage error (exit 2)" rc_is 2
+
+    printf '\n'
+    log_header "Integration tests"
+
+    ds 'y\nbackup\n' backup --test
+    entry 01
+    check "live backup copies files and records history" eval 'rc_is 0 && [ -f "$T_BACKUP/.config/app/init.lua" ] && [ -f "$T_BACKUP/.profile" ] && [ -n "$EN" ] && file_has "$T_HIST/$EN/meta" status=ok'
+    check "excluded files are not copied" is_absent "$T_BACKUP/.config/app/debug.log"
+    check "history and backup folders are private (700)" eval 'mode_is "$T_HIST" 700 && mode_is "$T_BACKUP" 700'
+    ds 'y\nbackup\n' backup --test
+    check "second backup reports 'Already in sync.' and adds no history" eval 'rc_is 0 && has "$T_OUT" "Already in sync." && entry 02 && [ -z "$EN" ]'
+
+    mkdir -p "$T_BACKUP/.config/app/Cache"
+    printf 'blob\n' >"$T_BACKUP/.config/app/Cache/blob"
+    printf 'db\n' >"$T_BACKUP/.config/app/state.sqlite3"
+    rsync -a "$T_BACKUP/" "$TEST_TMP/b1/"
+
+    printf 'init v2\n' >"$T_HOME/.config/app/init.lua"
+    rm "$T_HOME/.config/app/lua/mod.lua"
+    mkdir -p "$T_HOME/.config/app/new/sub"
+    printf 'x\n' >"$T_HOME/.config/app/new/sub/x.txt"
+    printf 'more noise\n' >>"$T_HOME/.config/app/debug.log"
+    ds 'y\nbackup\n' backup --test
+    entry 02
+    local e2=$EN
+    check "backup mirrors deletions" eval 'rc_is 0 && is_absent "$T_BACKUP/.config/app/lua/mod.lua" && [ -f "$T_BACKUP/.config/app/new/sub/x.txt" ]'
+    check "excluded files on the destination survive --delete" eval '[ -f "$T_BACKUP/.config/app/Cache/blob" ] && [ -f "$T_BACKUP/.config/app/state.sqlite3" ]'
+    T_OUT=$(<"$T_HIST/$e2/changes.diff")
+    check "changes.diff has real changes and no excluded files" eval 'has "$T_OUT" "+init v2" && has "$T_OUT" "-mod v1" && lacks "$T_OUT" "debug.log"'
+
+    printf 'init v3\n' >"$T_HOME/.config/app/init.lua"
+    printf 'y\n' >"$T_HOME/.config/app/y.txt"
+    ds 'y\nbackup\n' backup --test
+    entry 03
+    local e3=$EN
+
+    ds 'n\n' __revert "$e2"
+    check "revert preview flags [CONFLICT] with later unselected entries" eval 'rc_is 0 && has "$T_OUT" "[CONFLICT]" && has "$T_OUT" "init.lua" && has "$T_OUT" "$e3"'
+
+    ds 'y\nrevert\n' __revert "$e3" "$e2"
+    entry 04
+    check "stacked revert restores the baseline exactly" eval 'rc_is 0 && same_tree "$T_BACKUP" "$TEST_TMP/b1"'
+    check "stacked revert removes created paths deepest-first" is_absent "$T_BACKUP/.config/app/new"
+    check "revert entry references both reverted IDs" eval '[ -n "$EN" ] && file_has "$T_HIST/$EN/reverted_refs.list" "$e3" && file_has "$T_HIST/$EN/reverted_refs.list" "$e2"'
+    check "post-revert notice after reverting a backup" has "$T_OUT" "run: dotfiles restore"
+    local e4=$EN
+    ds 'y\nrevert\n' __revert "$e4"
+    check "a revert can itself be reverted" eval 'rc_is 0 && [ "$(<"$T_BACKUP/.config/app/init.lua")" = "init v3" ] && [ -f "$T_BACKUP/.config/app/new/sub/x.txt" ]'
+
+    # Restore.
+    printf 'local only\n' >"$T_HOME/.config/app/local-only.txt"
+    printf 'conf edited locally\n' >"$T_HOME/.config/tool/conf"
+    chmod 644 "$T_HOME/.config/app/run.sh"
+    ds 'y\nrestore\n' restore --test
+    check "restore is additive: local-only files survive, no [DELETE] lines" eval 'rc_is 0 && [ -f "$T_HOME/.config/app/local-only.txt" ] && lacks "$T_OUT" "[DELETE]"'
+    check "restore overwrites changed files" [ "$(<"$T_HOME/.config/tool/conf")" = "conf v1" ]
+    check "restore preserves file modes (run.sh back to 755)" mode_is "$T_HOME/.config/app/run.sh" 755
+    check "restore applies PERMISSION_RULES (secret -> 600)" mode_is "$T_HOME/.config/tool/secret" 600
+    check "permission-rule change appears in the preview" has "$T_OUT" "PERMISSION_RULES"
+    local er
+    for f in "$T_HIST"/*_restore; do er=${f##*/}; done
+    ds 'y\nrevert\n' __revert "$er"
+    check "reverting a restore puts ~ back" eval 'rc_is 0 && [ "$(<"$T_HOME/.config/tool/conf")" = "conf edited locally" ] && mode_is "$T_HOME/.config/tool/secret" 644'
+    check "no backup notice after reverting a restore" lacks "$T_OUT" "run: dotfiles restore"
+
+    # rsync wrappers.
+    local real_rsync
+    real_rsync=$(command -v rsync)
+    mkdir -p "$TEST_TMP/w24" "$TEST_TMP/wfail"
+    cat >"$TEST_TMP/w24/rsync" <<EOF
+#!/bin/sh
+for a in "\$@"; do [ "\$a" = --dry-run ] && exec "$real_rsync" "\$@"; done
+for a in "\$@"; do
+  if [ "\$a" = --itemize-changes ]; then
+    "$real_rsync" "\$@"; echo 'file has vanished: "$T_HOME/.config/app/gone.txt"' >&2; exit 24
+  fi
+done
+exec "$real_rsync" "\$@"
+EOF
+    cat >"$TEST_TMP/wfail/rsync" <<EOF
+#!/bin/sh
+for a in "\$@"; do [ "\$a" = --dry-run ] && exec "$real_rsync" "\$@"; done
+for a in "\$@"; do
+  if [ "\$a" = --itemize-changes ]; then
+    n=\$(cat "$TEST_TMP/wfail/count" 2>/dev/null || echo 0); n=\$((n + 1)); echo "\$n" >"$TEST_TMP/wfail/count"
+    "$real_rsync" "\$@"; rc=\$?
+    [ "\$n" -ge 2 ] && { echo "simulated failure" >&2; exit 23; }
+    exit \$rc
+  fi
+done
+exec "$real_rsync" "\$@"
+EOF
+    chmod +x "$TEST_TMP/w24/rsync" "$TEST_TMP/wfail/rsync"
+
+    printf 'init v4\n' >"$T_HOME/.config/app/init.lua"
+    T_PATH="$TEST_TMP/w24:$PATH"
+    ds 'y\nbackup\n' backup --test
+    T_PATH=$PATH
+    local ew
+    for f in "$T_HIST"/*_backup; do ew=${f##*/}; done
+    check "rsync exit 24 is only a warning" eval 'rc_is 0 && has "$T_OUT" "vanished" && file_has "$T_HIST/$ew/meta" status=ok && file_has "$T_HIST/$ew/meta" warnings=1 && file_has "$T_HIST/$ew/changes.list" "WARNING: 1 source file*"'
+
+    rm -rf "$TEST_TMP/pre"
+    rsync -a "$T_BACKUP/" "$TEST_TMP/pre/"
+    printf 'init v5\n' >"$T_HOME/.config/app/init.lua"
+    printf 'brand new\n' >"$T_HOME/.config/app/fresh.txt"
+    printf 'conf v5\n' >"$T_HOME/.config/tool/conf"
+    T_PATH="$TEST_TMP/wfail:$PATH"
+    ds 'y\nbackup\n' backup --test
+    T_PATH=$PATH
+    local ef
+    for f in "$T_HIST"/*_backup; do ef=${f##*/}; done
+    check "rsync failure: exit 1 and changes are rolled back" eval 'rc_is 1 && same_tree "$T_BACKUP" "$TEST_TMP/pre"'
+    check "rsync failure: history marks the run failed-rolled-back" eval 'file_has "$T_HIST/$ef/meta" status=failed-rolled-back && file_has "$T_HIST/$ef/changes.list" "STATUS: FAILED*"'
+    ds 'y\nrevert\n' __revert "$ef"
+    check "a failed, rolled-back entry is skipped by revert" eval 'rc_is 0 && has "$T_OUT" "already undone"'
+
+    # Locking.
+    local lock="$T_HIST/.lock" tries=0 holder
+    : >"$lock"
+    (
+        exec 9>>"$lock"
+        flock 9
+        printf '%s\tbackup\t2026-01-01 00:00:00\n' "$BASHPID" >"$lock"
+        exec sleep 30
+    ) &
+    holder=$!
+    while [[ ! -s $lock ]] && ((tries < 100)); do
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    rsync -a "$T_BACKUP/" "$TEST_TMP/pre2/"
+    ds 'y\nbackup\n' backup --test
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    check "a second run is refused while one is in progress" eval 'rc_is 1 && has "$T_OUT" "already in progress" && has "$T_OUT" "was not started" && same_tree "$T_BACKUP" "$TEST_TMP/pre2"'
+
+    T_OUT=$T_INTERNAL
+    printf 'unattended\n' >>"$T_HOME/.profile"
+    ds - backup --unsecure
+    check "backup --unsecure runs with no input (no terminal) and copies the change" eval 'rc_is 0 && file_has "$T_BACKUP/.profile" unattended && has "$T_OUT" "without confirmation"'
+    ds - restore --unsecure
+    check "--unsecure on restore is a usage error (exit 2)" rc_is 2
+    check "no unexpected internal errors in any run" [ -z "$T_INTERNAL" ]
+    printf '\n'
+    if ((T_FAIL == 0)); then
+        log_success "All $T_PASS tests passed."
+    else
+        _paint "$C_OUT" 31 "$T_FAIL of $((T_PASS + T_FAIL)) tests FAILED."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Section I: CLI
+# ---------------------------------------------------------------------------
+
+print_usage() {
+    cat <<'EOF'
+Usage: dotfiles <subcommand> [--test] [--unsecure]
+
+Subcommands:
+  backup [--test]   Preview, then mirror DOTFILE_PATHS from ~ to BACKUP_ROOT
+  backup --unsecure Same, without asking (for cron): files it deletes or
+                    overwrites in the backup stay in its history entry
+  restore [--test]  Preview, then copy DOTFILE_PATHS from BACKUP_ROOT to ~
+                    (adds and overwrites; never deletes anything in ~)
+  history           Browse past runs; select one or more to revert them
+                    (Tab: select, Enter: revert, Ctrl-D: diff, Ctrl-L: changes)
+  test              Check that dotfiles itself works correctly on this system
+  -h, --help        Show the full help, including dependencies
+EOF
+}
+
+print_help() {
+    find_missing_deps
+    local dep_line="" d name m
+    declare -A missing=()
+    for m in "${MISSING_DEPS[@]}"; do
+        if [[ $m == *"(coreutils)" ]]; then missing[coreutils]=1; fi
+        m=${m%% *}
+        missing[${m%%>=*}]=1
+    done
+    for d in "bash>=4.4" "rsync>=3.2.3" awk diff find flock coreutils fzf bat; do
+        name=${d%%>=*}
+        if [[ -n ${missing[$name]:-} ]]; then
+            dep_line+=" $d (missing)"
+        else
+            dep_line+=" $d"
+        fi
+    done
+    cat <<EOF
+Usage: dotfiles <subcommand> [--test] [--unsecure]
+
+Subcommands:
+  backup [--test]   Preview, then mirror DOTFILE_PATHS from ~ to BACKUP_ROOT
+  backup --unsecure Same, without asking (for cron): files it deletes or
+                    overwrites in the backup stay in its history entry
+  restore [--test]  Preview, then copy DOTFILE_PATHS from BACKUP_ROOT to ~
+                    (adds and overwrites; never deletes anything in ~)
+  history           Browse past runs; select one or more to revert them
+                    (Tab: select, Enter: revert, Ctrl-D: diff, Ctrl-L: changes)
+  test              Check that dotfiles itself works correctly on this system.
+                    Builds a throwaway fake home, backup and history folder in
+                    a temporary directory, runs real backups, restores, reverts
+                    and safety checks against them, prints PASS/FAIL for each,
+                    then deletes everything it made. It never reads or changes
+                    your real files, backup or history, and is not a preview of
+                    your next backup (backup/restore already show one).
+                    backup --test / restore --test run it first and stop if
+                    anything fails.
+  -h, --help        Show this help message
+
+Notes:
+  - backup is a mirror: files you delete from ~ are deleted from the backup.
+  - restore only adds and overwrites: it never deletes from ~, so a file you
+    deleted from the backup is NOT removed from ~ by a restore (remove it
+    by hand).
+  - Files matching EXCLUDE_PATTERNS are never copied and never deleted.
+  - .git/ directories are excluded: restored repos have no git history;
+    use their remotes.
+  - Every run asks for two confirmations. Runs with nothing to change create no
+    history entry. The last $HISTORY_LIMIT runs are kept; when the oldest is dropped,
+    entry numbers shift down by one (the timestamp stays the same).
+  - Configuration (paths, exclusions) is at the top of this script.
+    Back it up before replacing the script with a newer version.
+  - dotfiles copies files as-is and does not filter secrets. If you commit
+    BACKUP_ROOT to git, add your secrets (tokens, keys, credentials) to its
+    .gitignore yourself.
+  - Reverting a backup run changes BACKUP_ROOT only; run 'dotfiles restore'
+    afterwards to apply that state to this machine.
+
+Configuration:
+  BACKUP_ROOT   $BACKUP_ROOT
+  HISTORY_DIR   $HISTORY_DIR
+
+Dependencies (all required):
+ $dep_line
+EOF
+    printf '  %s\n' "${INSTALL_LINES[@]}"
+}
+
+usage_error() {
+    if [[ -n ${1:-} ]]; then log_error "$1"; fi
+    print_usage >&2
+    exit 2
+}
+
+main() {
+    local cmd=${1:-} with_test=0 arg
+    if (($# > 0)); then shift; fi
+    case $cmd in
+    -h | --help)
+        print_help
+        exit 0
+        ;;
+    backup | restore)
+        for arg in "$@"; do
+            case $arg in
+            --test) with_test=1 ;;
+            --unsecure)
+                [[ $cmd == backup ]] || usage_error "--unsecure is for backup only"
+                UNSECURE=1
+                ;;
+            *) usage_error "unknown argument: $arg" ;;
+            esac
+        done
+        check_dependencies
+        run_sync "$cmd" "$with_test"
+        ;;
+    history)
+        if (($# > 0)); then usage_error "history takes no arguments"; fi
+        check_dependencies
+        cmd_history
+        ;;
+    test)
+        if (($# > 0)); then usage_error "test takes no arguments"; fi
+        check_dependencies
+        log_header "dotfiles self-test (sandboxed; your real files are not touched)"
+        printf '\n'
+        if run_tests; then exit 0; else exit 1; fi
+        ;;
+    __show)
+        check_dependencies
+        cmd_show "$@"
+        ;;
+    __revert)
+        check_dependencies
+        validate_config
+        do_revert "$@"
+        ;;
+    '') usage_error ;;
+    *) usage_error "unknown subcommand: $cmd" ;;
+    esac
+}
+
+main "$@"

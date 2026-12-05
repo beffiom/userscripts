@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Night Light
+Comment=Turn the night light (gammastep) on or off until the next scheduled change
+Exec=/home/beffiom/.config/userscripts/bin/nightlight -d
+Icon=/home/beffiom/.config/userscripts/share/icons/nightlight.png
+Terminal=false
+Categories=Utility;
+Keywords=night;light;nightlight;gammastep;redshift;blue;warm;color;temperature;

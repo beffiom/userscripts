@@ -1,0 +1,21 @@
+# sports: one league (or competition) per line
+#   sport:::league:::@channel:::title filter:::competitors:::language
+# sport: one, or several from broad to specific (Combat,MMA): picking any of them shows the line; the icon
+#   and the download folder come from the most specific (the last).
+# title filter: words a video's title must contain, in order (several: split by |; !words: must not contain, e.g. |!Press|!Weigh-in). Case, accents
+#   and punctuation don't matter, so "Extended Highlights UCL" matches "Extended Highlights | UCL".
+# competitors (teams, fighters, drivers…): split by commas; a name with others it goes by in braces: {Man U, Man United, Manchester United}
+#   (shown as the longest). Only matchups naming one of them are listed ("A v. B", "A vs B", "A 2 - 1 B", "A at B": not
+#   compilations or features); empty: every video the filter matches.
+# language: the channel's own (es, fr…; empty: en). YouTube translates titles in other languages, so the
+#   filter is written in this one: LaLiga's "RESUMEN LALIGA", not the "HIGHLIGHTS LALIGA" YouTube shows in English.
+Soccer:::Premier League:::@NBCSports:::PREMIER LEAGUE HIGHLIGHTS:::Arsenal,{Man City, Manchester City},{Man U, Man United, Man Utd, Manchester United},{Spurs, Tottenham, Tottenham Hotspur},Brighton,Chelsea,Liverpool
+Soccer:::MLS:::@MLS:::Full Match Highlights:::{Miami, Inter Miami},LAFC
+Soccer:::La Liga:::@LaLiga:::RESUMEN LALIGA EA SPORTS:::{Barcelona, Barça, FC Barcelona},Real Madrid,{Atlético, Atlético de Madrid, Atlético Madrid}:::es
+#Soccer:::La Liga:::@ESPNFC:::LALIGA HIGHLIGHTS:::{Barcelona, Barça, FC Barcelona},Real Madrid,{Atlético, Atlético de Madrid, Atlético Madrid}:::en
+Soccer:::Champions League:::@cbssportsgolazo:::Extended Highlights UCL:::
+Basketball:::NBA:::@NBA:::FULL GAME HIGHLIGHTS|!EXTENDED:::{76ers, Sixers, Philadelphia 76ers},{Heat, Miami Heat},{Knicks, New York Knicks},{Spurs, San Antonio Spurs},{Timberwolves, Wolves, Minnesota Timberwolves},{Thunder, Oklahoma City Thunder},{Celtics, Boston Celtics}
+#Combat,Boxing:::Boxing:::@RingMagazine:::FIGHT HIGHLIGHTS|FIGHT REVIEW:::
+Combat,Boxing:::Boxing:::@DAZNBoxing:::HIGHLIGHTS|!Press|!Weigh-in|!Card:::
+#Combat,MMA:::ONE Championship:::@ONEChampionship:::Full Fight:::
+Combat,MMA:::UFC:::@UFConParamount:::Fight Highlights|Mini Highlights:::

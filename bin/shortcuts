@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+
+# Enable/Disable toggles for each tool
+enable_bash=true
+enable_fish=true
+enable_vifm=true
+enable_yazi=true
+
+shortcuts=$HOME/.config/userscripts/data/shortcuts
+updated_list=""
+
+# 1. Bash Shortcuts
+if [ "$enable_bash" = true ]; then
+    bashrc=$HOME/.bashrc
+    bash_shortcuts=$HOME/.config/bash/shortcutrc
+    rm -f "$bash_shortcuts"
+    mkdir -p "$HOME/.config/bash"
+    touch "$bash_shortcuts"
+    awk '{print "alias "$2"=\"cd "$3"\""}' "$shortcuts" | tee "$bash_shortcuts" > /dev/null
+    updated_list="${updated_list}Bash "
+fi
+
+# 2. Fish Shortcuts
+if [ "$enable_fish" = true ]; then
+    fish_shortcuts=$HOME/.config/fish/conf.d/shortcuts.fish
+    mkdir -p "$HOME/.config/fish/conf.d"
+    rm -f "$fish_shortcuts"
+    awk '{print "abbr -a " $2 " \"cd " $3 "\""}' "$shortcuts" > "$fish_shortcuts"
+    updated_list="${updated_list}Fish "
+fi
+
+# 3. Vifm Shortcuts
+if [ "$enable_vifm" = true ]; then
+    vifm_shortcuts=$HOME/.config/vifm/shortcutrc
+    mkdir -p "$HOME/.config/vifm"
+    rm -f "$vifm_shortcuts"
+    touch "$vifm_shortcuts"
+    # Uses $2 (e.g., gh, gdo) for the key sequence and $3 for the path
+    awk '{print "nnoremap " $2 " :cd " $3 "<cr>"}' "$shortcuts" > "$vifm_shortcuts"
+    updated_list="${updated_list}Vifm "
+fi
+
+# 4. Yazi Shortcuts
+if [ "$enable_yazi" = true ]; then
+    yazi_shortcuts=/tmp/shortcut.toml
+    yazi_keymap=$HOME/.config/yazi/keymap.toml
+    mkdir -p "$HOME/.config/yazi"
+
+    # Uses $2 (e.g., gh, gdo) for 'on', $3 for 'cd', and $1 for 'desc'
+    awk '{
+        split($2, keys, "");
+        key_str = "";
+        for (i = 1; i <= length(keys); i++) {
+            key_str = key_str "\"" keys[i] "\"" (i < length(keys) ? ", " : "");
+        }
+        printf "\t{ on = [ %s ], run = \"cd %s\", desc = \"Go to %s\" },\n", key_str, $3, $1
+    }' "$shortcuts" > "$yazi_shortcuts"
+
+    awk -v src="$yazi_shortcuts" '
+    /    # Go-To Start/ {
+      print
+      while ((getline line < src) > 0) print line
+      close(src)
+      skip=1
+      next
+    }
+    /    # Go-To End/ {
+      skip=0
+    }
+    !skip
+    ' "$yazi_keymap" > "$yazi_keymap".tmp && mv "$yazi_keymap".tmp "$yazi_keymap"
+    updated_list="${updated_list}Yazi "
+fi
+
+# Send dynamic notification reporting only updated tools
+if [ -n "$updated_list" ]; then
+    notify-send -u low "shortcuts updated: $updated_list"
+else
+    notify-send -u low "shortcuts updated: none"
+fi

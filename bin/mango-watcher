@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+
+# Helper: only signal mangobar if it has been running for at least 1 second
+signal_bar() {
+    pkill -O 1 -RTMIN+"$1" -x mangobar 2>/dev/null
+}
+
+# 1. Instant window/focus updates via MangoWM IPC (coalesced so rapid bursts fire once)
+(
+    {
+        mmsg watch focusing-client &
+        mmsg watch all-clients &
+        wait
+    } | while read -r _; do
+        while read -r -t 0.015 _; do :; done
+        signal_bar 1
+    done
+) &
+
+# 2. Instant mpv metadata & play/pause updates via MPRIS
+#(
+#  while true; do
+#    playerctl -p mpv --follow metadata --format '{{status}}{{title}}{{artist}}' 2>/dev/null | while read -r _; do
+#      signal_bar 2
+#    done
+#    sleep 2
+#  done
+#) &
+
+# 3. Instant VPN & Network IP/route updates via netlink
+(
+    ip monitor link address route | while read -r _; do
+        signal_bar 3
+        signal_bar 4
+    done
+) &
+
+# 4. Notifications on a network or VPN change: once things settle (2 s without a new event), compared with before
+net_state() { # on, off (airplane mode / networking switched off) or dropped (on, but no connection)
+    if ip route show default 2>/dev/null | grep -q .; then echo on
+    elif rfkill list wifi 2>/dev/null | grep -q "Soft blocked: yes" || [ "$(nmcli networking 2>/dev/null)" = disabled ]; then echo off
+    else echo dropped; fi
+}
+vpn_city() { local v; v=$(~/.config/mangobar/scripts/vpn.sh); printf '%s' "${v% *}"; } # (the bar's label, its glyph off)
+vpn_glyph=$(sed -n 's/^VPN_GLYPH="\([^"]*\)".*/\1/p' ~/.config/mangobar/scripts/vpn.sh) # (the bar's own)
+(
+    net=$(net_state) vpn=$(vpn_city)
+    ip monitor link address route | while read -r _; do
+        while read -r -t 2 _; do :; done
+        n=$(net_state) v=$(vpn_city)
+        if [ "$n" != "$net" ]; then
+            case "$n" in
+            on)
+                c=$(nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | grep -v -e ':loopback' -e ':wireguard' | head -1)
+                [[ "$c" == *ethernet* ]] && icon="󰈀" || icon="󰤨" # (a cable or Wi-Fi)
+                notify-send -a network "$icon Connected" "${c%%:*}" ;;
+            off) notify-send -a network "󰀝 Network off" ;;
+            dropped) [ "$net" = on ] && notify-send -a network "󰤫 Connection dropped" "No network: reconnecting…" ;;
+            esac
+            net=$n
+        fi
+        if [ "$v" != "$vpn" ]; then
+            if [ -z "$v" ]; then notify-send -a vpn "$vpn_glyph VPN disconnected" "Was: $vpn"
+            elif [ -z "$vpn" ]; then notify-send -a vpn "$vpn_glyph VPN connected" "$v"
+            else notify-send -a vpn "$vpn_glyph VPN switched" "$vpn → $v"; fi
+            vpn=$v
+        fi
+    done
+) &
+
+# 5. Battery: charger plugged in or out; charged past 90% (once a charge); 20%, 10%, 5% left (critical, once each a
+# discharge). Checked every 5 s (two small files; udevadm's events arrive late through a pipe)
+FULL=90 LOWS="20 10 5"
+bat=$(grep -l Battery /sys/class/power_supply/*/type 2>/dev/null | grep -v hidpp | head -1)
+ac=$(grep -l Mains /sys/class/power_supply/*/type 2>/dev/null | head -1)
+if [ -n "$bat" ]; then
+    (
+        bat=${bat%/type} ac=${ac%/type}
+        online=$(cat "$ac/online" 2>/dev/null) told=" " full_told=$(( $(<"$bat/capacity") > FULL ))
+        while :; do
+            pct=$(<"$bat/capacity") now=$(cat "$ac/online" 2>/dev/null)
+            if [ "$now" != "$online" ]; then
+                if [ "$now" = 1 ]; then notify-send -a battery "󰂄 Charging" "$pct%"; else notify-send -a battery "󰚦 On battery" "$pct%"; fi
+                online=$now
+                signal_bar 5
+            fi
+            if [ "$now" = 1 ]; then
+                told=" " # (a new discharge warns again)
+                ((pct > FULL && !full_told)) && notify-send -a battery "󰁹 Charged" "$pct%: you can unplug" && full_told=1
+            else
+                ((pct <= FULL)) && full_told=0
+                new=0
+                for low in $LOWS; do # (one warning, even if it's already past more than one, e.g. at startup)
+                    ((pct <= low)) && [[ "$told" != *" $low "* ]] && told="$told$low " && new=1
+                done
+                ((new)) && notify-send -a battery -u critical "󰂃 Battery low" "$pct% left: plug in"
+            fi
+            ((pct <= 21)) && signal_bar 5 # (the bar shows it from 20%)
+            sleep 5
+        done
+    ) &
+fi
+
+wait

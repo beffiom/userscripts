@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# nightlight — gammastep wrapper: scheduled night light with manual
+# enable/disable that lasts until the schedule next agrees.
+#
+# `nightlight daemon` (start it from mango: exec_once) runs gammastep and
+# switches it between three modes:
+#   scheduled   plain gammastep, following ~/.config/gammastep/config.ini
+#   forced on   gammastep -t NIGHT:NIGHT   until the next scheduled "off"
+#   forced off  gammastep -t DAY:DAY       until the next scheduled "on"
+# It sends a notification and updates mangobar whenever the night light turns
+# on or off, whether by schedule or by hand. No init system needed: it's a
+# plain background process, and enable/disable start it if it isn't running.
+set -uo pipefail
+
+# ------------------------------------------------------------------ config ---
+BAR_SIGNAL=10      # mangobar module "custom/nightlight" listens on SIGRTMIN+10
+ICON=$'\U000F0594' # nerd-font moon (󰖔)
+GS_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/gammastep/config.ini"
+
+DIR="${XDG_RUNTIME_DIR:-/tmp/nightlight-$UID}/nightlight"
+OVERRIDE="$DIR/override" # MODE(on|off) \t UNTIL(epoch)
+CURRENT="$DIR/current"   # STATE(on|off) \t SOURCE(scheduled|manual) \t UNTIL \t GAMMASTEP_PID
+PIDFILE="$DIR/daemon.pid"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+MENU=0
+
+usage() {
+    cat <<EOF
+nightlight — night light (gammastep) on a schedule, with manual overrides
+
+Usage: nightlight [-d] [COMMAND]
+
+Commands:
+  status      is gammastep running, and is the night light on (default)
+  enable      turn on now, until the next scheduled turn-off
+  disable     turn off now, until the next scheduled turn-on
+  auto        drop a manual enable/disable, follow the schedule again
+  daemon      run gammastep and the schedule (start this from mango)
+
+Options:
+  -d          open the vicinae menu
+  -h          show this help
+
+Schedule: dawn-time / dusk-time in $GS_CONFIG
+EOF
+}
+
+# ---------------------------------------------------------------- helpers ---
+now() { # NIGHTLIGHT_NOW_FILE (tests only): a file holding a fake epoch
+    if [[ -n "${NIGHTLIGHT_NOW_FILE-}" ]]; then cat "$NIGHTLIGHT_NOW_FILE"; else date +%s; fi
+}
+bar() { pkill -RTMIN+"$BAR_SIGNAL" -x mangobar 2>/dev/null || true; }
+notify() { notify-send -t 3000 -a nightlight -i weather-clear-night "$@"; }
+die() {
+    if ((MENU)); then notify -u normal "Night light" "$1"; else printf 'nightlight: %s\n' "$1" >&2; fi
+    exit 1
+}
+
+# conf KEY [DEFAULT] — a value from gammastep's config.ini
+conf() {
+    local v
+    v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^;#]*\).*/\1/p" "$GS_CONFIG" 2>/dev/null | tail -n 1)
+    v=${v%"${v##*[![:space:]]}"}
+    printf '%s' "${v:-${2-}}"
+}
+
+# hm2min "17:30" → 1050
+hm2min() { [[ "$1" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] && echo $((10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]})); }
+
+# load_schedule → DUSK, DAWN (minutes after midnight when the fades start),
+# DUSK_HM, DAWN_HM; TEMP_DAY, TEMP_NIGHT
+load_schedule() {
+    local dusk dawn
+    dusk=$(conf dusk-time) dawn=$(conf dawn-time)
+    DUSK_HM=${dusk%%-*} DAWN_HM=${dawn%%-*}
+    DUSK=$(hm2min "$DUSK_HM") && DAWN=$(hm2min "$DAWN_HM") ||
+        die "set dawn-time and dusk-time (e.g. 07:00-07:30) in $GS_CONFIG"
+    TEMP_DAY=$(conf temp-day 6500) TEMP_NIGHT=$(conf temp-night 4500)
+}
+
+minute_of() {
+    local hm
+    hm=$(date -d "@$1" +%H:%M)
+    hm2min "$hm"
+}
+
+# scheduled_on EPOCH — is the night light on at that time by the schedule?
+# "on" from the start of the dusk fade to the start of the dawn fade.
+scheduled_on() {
+    local m
+    m=$(minute_of "$1")
+    if ((DUSK > DAWN)); then ((m >= DUSK || m < DAWN)); else ((m >= DUSK && m < DAWN)); fi
+}
+
+# next_at EPOCH HH:MM — the first time after EPOCH the clock reads HH:MM
+next_at() {
+    local day t
+    day=$(date -d "@$1" +%F)
+    t=$(date -d "$day $2" +%s)
+    ((t > $1)) || t=$(date -d "$day $2 next day" +%s)
+    echo "$t"
+}
+
+# when EPOCH → "07:00" today, "07:00 tomorrow", or "Fri 07:00"
+when() {
+    local d
+    d=$((($(date -d "$(date -d "@$1" +%F)" +%s) - $(date -d "$(date -d "@$(now)" +%F)" +%s) + 43200) / 86400))
+    case $d in
+    0) date -d "@$1" +%H:%M ;;
+    1) date -d "@$1" '+%H:%M tomorrow' ;;
+    *) date -d "@$1" '+%a %H:%M' ;;
+    esac
+}
+
+# --------------------------------------------------------------- the state ---
+# daemon_pid → prints the running daemon's PID (checked against its cmdline,
+# so a recycled PID never counts)
+daemon_pid() {
+    local p
+    [[ -r "$PIDFILE" ]] || return 1
+    read -r p <"$PIDFILE"
+    [[ -n "$p" ]] && { tr '\0' ' ' <"/proc/$p/cmdline"; } 2>/dev/null | grep -q "nightlight daemon" || return 1
+    echo "$p"
+}
+
+# read_override → OV_MODE, OV_UNTIL; fails (and forgets it) once expired
+read_override() {
+    OV_MODE='' OV_UNTIL=0
+    [[ -r "$OVERRIDE" ]] || return 1
+    IFS=$'\t' read -r OV_MODE OV_UNTIL <"$OVERRIDE" || true
+    [[ "$OV_MODE" == on || "$OV_MODE" == off ]] && (($(now) < OV_UNTIL)) && return 0
+    rm -f "$OVERRIDE"
+    OV_MODE='' OV_UNTIL=0
+    return 1
+}
+
+# decide → STATE (on|off), SOURCE (scheduled|manual), UNTIL (next change),
+# GS_ARGS (how gammastep should run)
+decide() {
+    local t
+    t=$(now)
+    if read_override; then
+        STATE=$OV_MODE SOURCE=manual UNTIL=$OV_UNTIL
+        if [[ "$STATE" == on ]]; then GS_ARGS="-t $TEMP_NIGHT:$TEMP_NIGHT"; else GS_ARGS="-t $TEMP_DAY:$TEMP_DAY"; fi
+    else
+        SOURCE=scheduled GS_ARGS=''
+        if scheduled_on "$t"; then
+            STATE=on UNTIL=$(next_at "$t" "$DAWN_HM")
+        else
+            STATE=off UNTIL=$(next_at "$t" "$DUSK_HM")
+        fi
+    fi
+}
+
+# ------------------------------------------------------------------ daemon ---
+# Runs gammastep as a child and re-decides every ≤30s, at every scheduled
+# change, and at once when the CLI sends SIGUSR1. Sleeps are `sleep & wait`
+# so signals are handled immediately.
+daemon_main() {
+    mkdir -p "$DIR" || exit 1
+    exec 9>"$DIR/daemon.lock"
+    flock -n 9 || {
+        echo "nightlight: daemon already running" >&2
+        exit 0
+    }
+    echo "$$" >"$PIDFILE"
+    load_schedule
+
+    # take over from a gammastep started some other way (e.g. a plain
+    # exec_once=gammastep): two can't adjust the same screen
+    local p
+    for p in $(pgrep -x gammastep); do kill "$p" 2>/dev/null; done
+
+    CHILD='' CHILD_ARGS='' NAP=''
+    local last='' first=1 fails=0 started=0 warned=0 wait_s
+    trap 'stop_child; rm -f "$CURRENT" "$PIDFILE"; bar; exit 0' TERM INT HUP
+    trap ':' USR1 # just wakes the wait below
+
+    while :; do
+        load_schedule # picks up config edits
+        decide
+        if [[ -z "$CHILD" || "$GS_ARGS" != "$CHILD_ARGS" ]] || ! kill -0 "$CHILD" 2>/dev/null; then
+            # gammastep died on its own soon after starting: count it, and
+            # don't hammer it if it keeps failing
+            if [[ -n "$CHILD" && "$GS_ARGS" == "$CHILD_ARGS" ]] && ! kill -0 "$CHILD" 2>/dev/null; then
+                (($(now) - started < 10)) && fails=$((fails + 1)) || fails=0
+            fi
+            stop_child
+            if ((fails < 3)); then
+                # shellcheck disable=SC2086
+                gammastep $GS_ARGS </dev/null >/dev/null 2>&1 &
+                CHILD=$! CHILD_ARGS=$GS_ARGS started=$(now)
+            elif ((!warned)); then
+                notify -u normal "Night light" "gammastep keeps exiting — is another one running? (nightlight status)"
+                warned=1
+            fi
+        fi
+        kill -0 "${CHILD:-0}" 2>/dev/null && warned=0
+        printf '%s\t%s\t%s\t%s\n' "$STATE" "$SOURCE" "$UNTIL" "${CHILD:-}" >"$CURRENT.tmp" && mv "$CURRENT.tmp" "$CURRENT"
+
+        if [[ "$STATE" != "$last" ]]; then
+            bar
+            # no notification for the state at login, only for changes
+            ((first)) || announce
+            last=$STATE
+        fi
+        first=0
+
+        wait_s=$((UNTIL - $(now)))
+        ((wait_s > 30 || wait_s < 1)) && wait_s=30
+        ((fails >= 3)) && wait_s=30
+        sleep "$wait_s" &
+        NAP=$!
+        wait "$NAP" 2>/dev/null
+        kill "$NAP" 2>/dev/null
+        NAP=''
+        ((fails >= 3)) && fails=2 # try gammastep again every 30s
+    done
+}
+
+stop_child() {
+    [[ -n "${CHILD:-}" ]] || return 0
+    kill "$CHILD" 2>/dev/null && wait "$CHILD" 2>/dev/null
+    CHILD='' CHILD_ARGS=''
+}
+
+announce() {
+    local how
+    if [[ "$SOURCE" == manual ]]; then how="Manually — until $(when "$UNTIL")"; else
+        if [[ "$STATE" == on ]]; then how="Scheduled — off at $(when "$UNTIL")"; else how="Scheduled — on at $(when "$UNTIL")"; fi
+    fi
+    if [[ "$STATE" == on ]]; then notify "Night light on" "$how"; else notify "Night light off" "$how"; fi
+}
+
+# --------------------------------------------------------------- commands ---
+# describe → sets DESC (one line about the night light), ON and RUNNING (0/1),
+# SRC (scheduled|manual, when the daemon runs).
+# Sets variables instead of printing, so callers must not run it in $(…).
+describe() {
+    local st src until gs dpid
+    ON=0 RUNNING=0 DESC='' SRC=''
+    if dpid=$(daemon_pid) && [[ -r "$CURRENT" ]]; then
+        IFS=$'\t' read -r st src until gs <"$CURRENT"
+        [[ -n "$gs" ]] && kill -0 "$gs" 2>/dev/null && RUNNING=1
+        if ((!RUNNING)); then
+            DESC="Off — gammastep isn't running (it keeps failing; is another one running?)"
+            return
+        fi
+        [[ "$st" == on ]] && ON=1
+        SRC=$src
+        if [[ "$src" == manual ]]; then
+            DESC="${st^} — manually, until $(when "$until")"
+        elif ((ON)); then
+            DESC="On — scheduled, off at $(when "$until")"
+        else
+            DESC="Off — scheduled, on at $(when "$until")"
+        fi
+    elif pgrep -x gammastep >/dev/null; then
+        # a gammastep not run by nightlight: it follows the schedule
+        RUNNING=1
+        load_schedule
+        scheduled_on "$(now)" && ON=1
+        DESC="$( ((ON)) && echo On || echo Off) — scheduled (gammastep running without the nightlight daemon)"
+    else
+        DESC="Off — gammastep isn't running"
+    fi
+}
+
+cmd_status() {
+    local pid
+    describe
+    echo "Night light: $DESC"
+    if pid=$(daemon_pid); then
+        echo "Daemon: running (pid $pid)"
+    else
+        echo "Daemon: not running (start: nightlight daemon)"
+    fi
+}
+
+# set_mode on|off|auto — record the override, then make the daemon act on it
+set_mode() {
+    local want=$1 t pid i
+    load_schedule
+    t=$(now)
+    mkdir -p "$DIR" || die "cannot create $DIR"
+    case $want in
+    on)
+        if scheduled_on "$t"; then rm -f "$OVERRIDE"; else
+            printf 'on\t%s\n' "$(next_at "$t" "$DAWN_HM")" >"$OVERRIDE"
+        fi
+        ;;
+    off)
+        if scheduled_on "$t"; then printf 'off\t%s\n' "$(next_at "$t" "$DUSK_HM")" >"$OVERRIDE"; else
+            rm -f "$OVERRIDE"
+        fi
+        ;;
+    auto) rm -f "$OVERRIDE" ;;
+    esac
+    if pid=$(daemon_pid); then
+        kill -USR1 "$pid"
+    else
+        setsid -f "$SELF" daemon </dev/null >/dev/null 2>&1
+    fi
+    # wait (≤6s: gammastep fades out before it hands over) for the daemon
+    # to apply it
+    for i in $(seq 60); do
+        sleep 0.1
+        describe
+        ((RUNNING)) || continue
+        case $want in
+        on) ((ON)) && break ;;
+        off) ((!ON)) && break ;;
+        auto) [[ "$SRC" == scheduled ]] && break ;;
+        esac
+    done
+    describe
+    ((MENU)) || echo "Night light: $DESC"
+}
+
+cmd_bar() {
+    describe
+    ((ON)) && printf ' %s\n' "$ICON"
+    exit 0
+}
+
+# ------------------------------------------------------------ vicinae menu ---
+# Screens for lib/vmenu.sh: Esc closes (one level).
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+screen_main() {
+    local status action choice
+    describe
+    status="Status: $DESC"
+    if ((ON)); then action="Disable"; else action="Enable"; fi
+    choice=$(printf '%s\n%s\n' "$status" "$action" |
+        vm_pick -n "Night Light" -p "Night light" -s "Night light") || return "$VM_BACK"
+    case "$choice" in
+    Enable) set_mode on ;;
+    Disable) set_mode off ;;
+    *) return "$VM_STAY" ;; # the status row isn't an action
+    esac
+}
+
+# ------------------------------------------------------------------- main ---
+args=()
+for a in "$@"; do
+    case $a in
+    -d | --dmenu) MENU=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+if ((MENU)); then
+    command -v "${VICINAE_BIN:-vicinae}" >/dev/null || die "vicinae not found"
+    vm_nav screen_main
+    exit 0
+fi
+
+case "${1:-status}" in
+status) cmd_status ;;
+enable | on) set_mode on ;;
+disable | off) set_mode off ;;
+auto) set_mode auto ;;
+daemon) daemon_main ;;
+bar) cmd_bar ;;
+help) usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

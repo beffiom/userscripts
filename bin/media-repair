@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# media-repair — fix broken timestamps in video files by remuxing them with
+# ffmpeg (no re-encoding: -c copy, regenerated PTS, ignore stream errors).
+#
+# The repaired copy is written next to the original as a hidden temp file.
+# The original is only replaced when the copy is verified:
+#   - ffmpeg finished without error, and ffprobe can read the copy
+#   - the copy has the same streams (video/audio/subtitle…) as the original
+#   - its duration matches the original's (within 1%, at least 2s)
+#   - the whole copy can be read through (demuxed) without errors
+# Otherwise the original is left untouched and the copy is kept beside it
+# as NAME_1.EXT (NAME_2… if that exists).
+set -uo pipefail
+
+usage() {
+    cat <<EOF
+media-repair — remux video files to fix broken timestamps, safely
+
+Usage: media-repair [FILE…]     (default: every *.mkv in this folder)
+
+  Each file is repaired into a temp copy next to it and checked. A copy that
+  passes replaces the original; one that doesn't is kept as NAME_1.EXT and
+  the original is not touched.
+
+Options:
+  -h      show this help
+EOF
+}
+
+die() {
+    printf 'media-repair: %s\n' "$*" >&2
+    exit 1
+}
+
+TMP='' # the temp copy in progress, removed if we're interrupted
+trap '[[ -n "$TMP" ]] && rm -f -- "$TMP"' EXIT
+trap 'exit 130' INT TERM
+
+duration() { ffprobe -v error -show_entries format=duration -of csv=p=0 -- "$1" 2>/dev/null; }
+streams() { ffprobe -v error -show_entries stream=codec_type -of csv=p=0 -- "$1" 2>/dev/null | sort | paste -sd, -; }
+
+# verify ORIGINAL COPY — succeeds if COPY is a sound replacement; sets WHY
+verify() {
+    local orig=$1 copy=$2 d1 d2 s1 s2
+    WHY=''
+    [[ -s "$copy" ]] || { WHY="the copy is empty"; return 1; }
+    s2=$(streams "$copy")
+    [[ -n "$s2" ]] || { WHY="ffprobe can't read the copy"; return 1; }
+    s1=$(streams "$orig")
+    [[ "$s1" == "$s2" ]] || { WHY="streams differ (original: ${s1:-unreadable}; copy: $s2)"; return 1; }
+    d1=$(duration "$orig") d2=$(duration "$copy")
+    [[ "$d1" =~ ^[0-9.]+$ ]] || { WHY="the original's duration can't be read, so the copy can't be compared"; return 1; }
+    [[ "$d2" =~ ^[0-9.]+$ ]] || { WHY="the copy's duration can't be read"; return 1; }
+    awk -v a="$d1" -v b="$d2" 'BEGIN { d = a - b; if (d < 0) d = -d; tol = a / 100; if (tol < 2) tol = 2; exit !(d <= tol) }' ||
+        { WHY="duration differs (original ${d1%.*}s, copy ${d2%.*}s)"; return 1; }
+    ffmpeg -nostdin -v error -i "$copy" -map 0 -c copy -f null - 2>&1 | grep -q . &&
+        { WHY="errors while reading the copy through"; return 1; }
+    return 0
+}
+
+# free_name PATH → PATH with _1 (or _2, …) before the extension, unused
+free_name() {
+    local dir base stem ext n=1 out
+    dir=$(dirname -- "$1") base=$(basename -- "$1")
+    if [[ "$base" == *.* ]]; then stem=${base%.*} ext=.${base##*.}; else stem=$base ext=''; fi
+    while out="$dir/${stem}_$n$ext"; [[ -e "$out" ]]; do n=$((n + 1)); done
+    printf '%s' "$out"
+}
+
+repair() {
+    local f=$1 dir base kept
+    [[ -f "$f" ]] || { echo "✘ $f: not a file"; return 1; }
+    dir=$(dirname -- "$f") base=$(basename -- "$f")
+    TMP=$(mktemp --tmpdir="$dir" ".${base%.*}.repair-XXXXXX.${base##*.}") || { echo "✘ $f: can't create a temp file in $dir"; return 1; }
+
+    if ! ffmpeg -nostdin -v error -y -err_detect ignore_err -i "$f" -map 0 -c copy \
+        -fflags +genpts -avoid_negative_ts make_zero -- "$TMP"; then
+        rm -f -- "$TMP"
+        TMP=''
+        echo "✘ $f: ffmpeg failed; original untouched"
+        return 1
+    fi
+
+    if verify "$f" "$TMP"; then
+        mv -f -- "$TMP" "$f" && TMP='' || { echo "✘ $f: couldn't replace the original (copy left at $TMP)"; TMP=''; return 1; }
+        echo "✔ $f: repaired and verified; original replaced"
+    else
+        kept=$(free_name "$f")
+        mv -- "$TMP" "$kept" && TMP=''
+        echo "⚠ $f: copy not verified ($WHY); original untouched, copy saved as $(basename -- "$kept")"
+        return 2
+    fi
+}
+
+# ------------------------------------------------------------------- main ---
+case ${1-} in -h | --help) usage; exit 0 ;; -*) usage >&2; exit 1 ;; esac
+for dep in ffmpeg ffprobe; do command -v "$dep" >/dev/null || die "$dep not found"; done
+
+if (($#)); then
+    files=("$@")
+else
+    shopt -s nullglob
+    files=(*.mkv)
+    ((${#files[@]})) || die "no .mkv files here (or pass files as arguments)"
+fi
+
+ok=0 kept=0 failed=0
+for f in "${files[@]}"; do
+    repair "$f"
+    case $? in 0) ok=$((ok + 1)) ;; 2) kept=$((kept + 1)) ;; *) failed=$((failed + 1)) ;; esac
+done
+echo "Done: $ok replaced, $kept kept as _1 copies, $failed failed"
+((failed == 0))

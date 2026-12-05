@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Power
+Comment=Lock, log out, reboot or shut down
+Exec=/home/beffiom/.config/userscripts/bin/power -d
+Icon=/home/beffiom/.config/userscripts/share/icons/power.png
+Terminal=false
+Categories=Utility;
+Keywords=power;shutdown;reboot;restart;logout;lock;

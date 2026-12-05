@@ -1,0 +1,21 @@
+# podcasts: one show per line
+#   genre:::type:::name:::feed:::language
+# type: RSS (feed: the RSS address) or YT (feed: the YouTube channel's address, /channel/UC… or /@handle)
+# genre: one or more (split by commas) of GENRES in lib/media.ts; language: the show's own (empty: en)
+Technology:::RSS:::Better Offline:::https://www.omnycontent.com/d/playlist/e73c998e-6e60-432f-8610-ae210140c5b1/cf0c25ad-cf01-4da5-ae1c-b0fc015f790e/53ed270b-7147-4f70-81c2-b0fc015fe4ed/podcast.rss:::en
+Self Development:::YT:::Chris Williamson:::https://www.youtube.com/channel/UCIaH-gZIVC432YRjNVvnyCA:::en
+Technology:::RSS:::Command Line Heroes:::https://api.riverside.com/hosting/dpRAL2Z3.rss:::en
+Technology:::RSS:::Darknet Diaries:::https://podcast.darknetdiaries.com:::en
+Philosophy,Self Development:::YT:::GRAVEMIND:::https://www.youtube.com/channel/UCScflSOdcArX0i6feJ_blcw:::en
+Self Development:::YT:::HealthyGamerGG:::https://www.youtube.com/channel/UClHVl2N3jPEbkNJVx-ItQIQ:::en
+Philosophy:::RSS:::Johnathan Bi:::https://api.substack.com/feed/podcast/2648818/s/129375.rss:::en
+Technology:::RSS:::Lex Fridman Podcast:::https://lexfridman.com/feed/podcast/:::en
+Lifestyle:::YT:::Luke Smith:::https://www.youtube.com/channel/UC2eYFnH61tmytImy1mTYvhA:::en
+Philosophy,Self Development:::YT:::The Ark:::https://www.youtube.com/channel/UCPCFdebTsIdOmNysycTKEZQ:::en
+Self Development:::RSS:::The Knowledge Project:::https://feeds.megaphone.fm/FSMI7575968096:::en
+Philosophy:::RSS:::The Nietzsche Podcast:::https://anchor.fm/s/471f49a0/podcast/rss:::en
+History:::RSS:::The Rest Is History:::https://feeds.megaphone.fm/GLT4787413333:::en
+Self Development:::RSS:::The Uberboyo Show:::https://api.substack.com/feed/podcast/839344.rss:::en
+News & Business,Technology:::RSS:::The Vergecast:::https://feeds.megaphone.fm/vergecast:::en
+History:::RSS:::WhatifAlthist | World History, Philosophy, Culture:::https://feeds.megaphone.fm/whatifalthist:::en
+Technology:::RSS:::Your Undivided Attention:::https://feeds.simplecast.com/rZ0cYk12:::en

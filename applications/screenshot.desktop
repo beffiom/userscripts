@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot
+Comment=Take a screenshot of an area, window or screen
+Exec=/home/beffiom/.config/userscripts/bin/screenshot -d
+Icon=/home/beffiom/.config/userscripts/share/icons/screenshot.png
+Terminal=false
+Categories=Utility;
+Keywords=screenshot;capture;grim;screen;print;

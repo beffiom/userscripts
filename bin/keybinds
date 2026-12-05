@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# keybinds — MangoWM keybinding cheat sheet, read from mango's config.conf.
+# Every bind with a "## description" comment is listed, with $variables
+# expanded. Prints to the terminal, or shows in vicinae with -d.
+set -uo pipefail
+
+usage() {
+    cat <<EOF
+keybinds — MangoWM keybinding cheat sheet
+
+Usage: keybinds [-d] [-s]
+
+  (no options)   print the cheat sheet
+Options:
+  -d             show it in vicinae (Esc closes)
+  -s             prefix each row with its [Section]
+  -h             show this help
+
+Source: $CONFIG (binds with a "## description" comment)
+EOF
+}
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/mango/config.conf"
+SHOW_SECTIONS=0 # default for -s
+MENU=0
+
+for a in "$@"; do
+    case $a in
+    -d | --dmenu) MENU=1 ;;
+    -s | --sections) SHOW_SECTIONS=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+    esac
+done
+
+fail() {
+    if ((MENU)); then notify-send -a keybinds "Keybindings" "$1"; else printf 'keybinds: %s\n' "$1" >&2; fi
+    exit 1
+}
+[[ -f "$CONFIG" ]] || fail "config not found at $CONFIG"
+
+table() {
+    awk -v show_sec="$SHOW_SECTIONS" '
+function format_mod(m) {
+    for (var_name in vars) {
+        gsub("\\$" var_name, vars[var_name], m)
+    }
+    gsub(/SUPER/, "Super", m)
+    gsub(/SHIFT/, "Shift", m)
+    gsub(/CTRL/, "Ctrl", m)
+    gsub(/ALT/, "Alt", m)
+    gsub(/\+/, " + ", m)
+    return m
+}
+
+function eval_desc(d,    var_name, clean_val) {
+    for (var_name in vars) {
+        clean_val = vars[var_name]
+        gsub(/-/, " ", clean_val)
+        gsub("\\$" var_name, clean_val, d)
+    }
+    return d
+}
+
+BEGIN {
+    section = "General"
+    count = 0
+    max_sec = 0
+    max_key = 0
+}
+
+# 1. Capture variables (e.g., var=browser_alt,mullvad-browser)
+/^var=/ {
+    sub(/^var=/, "")
+    idx = index($0, ",")
+    if (idx > 0) {
+        k = substr($0, 1, idx - 1)
+        v = substr($0, idx + 1)
+        for (var_name in vars) {
+            gsub("\\$" var_name, vars[var_name], v)
+        }
+        vars[k] = v
+    }
+    next
+}
+
+# 2. Track major section headers and strip "Shortcuts" / "Shorcuts"
+/^##############################################/ {
+    getline header_line
+    if (header_line ~ /^# /) {
+        sub(/^# +/, "", header_line)
+        sub(/ +Short?cuts *$/, "", header_line)
+        section = header_line
+    }
+    getline # skip closing border
+    next
+}
+
+# 3. Parse keyboard, mouse, axis, and gesture bindings containing ##
+/^(bindc?|bindl?|mousebind|axisbind|gesturebind)=/ && /##/ {
+    split($0, parts, / *## */)
+    rule = parts[1]
+    desc = eval_desc(parts[2])
+
+    # Identify binding type
+    eq_idx = index(rule, "=")
+    btype = substr(rule, 1, eq_idx - 1)
+    body = substr(rule, eq_idx + 1)
+    split(body, fields, ",")
+
+    if (btype == "bind" || btype == "bindc" || btype == "bindl") {
+        mod = format_mod(fields[1])
+        key = fields[2]
+        for (var_name in vars) {
+            gsub("\\$" var_name, vars[var_name], key)
+        }
+        if (key == "slash") key = "/"
+        if (key == "Return") key = "Enter"
+
+        combo = (mod == "none" || mod == "") ? key : mod " + " key
+
+    } else if (btype == "mousebind") {
+        mod = format_mod(fields[1])
+        btn = fields[2]
+        if (btn == "btn_left") btn = "Left Click"
+        else if (btn == "btn_right") btn = "Right Click"
+        else if (btn == "btn_middle") btn = "Middle Click"
+
+        combo = (mod == "none" || mod == "") ? btn : mod " + " btn
+
+    } else if (btype == "axisbind") {
+        mod = format_mod(fields[1])
+        dir = fields[2]
+        if (dir == "UP") dir = "Scroll Up"
+        else if (dir == "DOWN") dir = "Scroll Down"
+        else if (dir == "LEFT") dir = "Scroll Left"
+        else if (dir == "RIGHT") dir = "Scroll Right"
+
+        combo = (mod == "none" || mod == "") ? dir : mod " + " dir
+
+    } else if (btype == "gesturebind") {
+        mod = format_mod(fields[1])
+        dir = fields[2]
+        fingers = fields[3]
+        dir = toupper(substr(dir, 1, 1)) substr(dir, 2)
+        gesture = fingers "-Finger Swipe " dir
+
+        combo = (mod == "none" || mod == "") ? gesture : mod " + " gesture
+    }
+
+    count++
+    sec_arr[count] = section
+    key_arr[count] = combo
+    desc_arr[count] = desc
+
+    if (length(section) > max_sec) max_sec = length(section)
+    if (length(combo) > max_key) max_key = length(combo)
+}
+
+END {
+    for (i = 1; i <= count; i++) {
+        if (show_sec == 1) {
+            sec_col = sprintf("[%s]", sec_arr[i])
+            printf "%-*s   %-*s   →   %s\n", max_sec + 2, sec_col, max_key, key_arr[i], desc_arr[i]
+        } else {
+            printf "%-*s   →   %s\n", max_key, key_arr[i], desc_arr[i]
+        }
+    }
+}
+' "$CONFIG"
+}
+
+if ((!MENU)); then
+    table
+    exit 0
+fi
+
+# Screens for lib/vmenu.sh: Esc closes; picking a row just keeps it open.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+screen_main() {
+    table | vm_pick -n "Keybindings" -p "Search keybindings" -s "MangoWM keybindings ({count})" >/dev/null ||
+        return "$VM_BACK"
+    return "$VM_STAY"
+}
+vm_nav screen_main

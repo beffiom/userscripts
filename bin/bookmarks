@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# bookmarks — plain-text bookmark manager (fzf in the terminal, or vicinae).
+# Bookmarks live in MARKS_FILE, one per line: category::url
+set -uo pipefail
+
+MARKS_FILE="$HOME/.config/userscripts/data/marks.txt"
+
+usage() {
+    cat <<EOF
+bookmarks — copy, add or remove bookmarks kept in a plain text file
+
+Usage: bookmarks [-d] [ACTION]
+
+With no action, pick a bookmark and copy its URL to the clipboard.
+
+Actions:
+  -a, --add [URL]   add a bookmark; asks for the URL if not given, then for a
+                    category (pick one, or type a new one)
+  -r, --remove      pick a bookmark and delete it
+  -h, --help        show this help
+
+Options:
+  -d, --dmenu       use vicinae instead of fzf. With no action, the list also
+                    offers "Add bookmark…" and "Remove bookmark…"; when adding,
+                    a URL on the clipboard is filled in for you.
+
+Examples:
+  bookmarks                       pick & copy (fzf)
+  bookmarks -a https://lwn.net    add, then choose a category
+  bookmarks -d                    pick & copy, add or remove (vicinae)
+
+File: ${MARKS_FILE/#$HOME/\~}   (format: category::url)
+EOF
+}
+
+ADD_ROW="＋ Add bookmark…"
+REMOVE_ROW="－ Remove bookmark…"
+
+say() { notify-send -a bookmarks -u low "$@"; }
+info() { # notify, and echo too when run in a terminal
+    say "$@"
+    ((MENU)) || printf '%s\n' "$*"
+}
+fail() {
+    say "$@"
+    ((MENU)) || printf 'bookmarks: %s\n' "$*" >&2
+    exit 1
+}
+
+# Menu screens use lib/vmenu.sh: Esc goes back one screen.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+# pick PROMPT — choose a line from stdin; prints it, or the typed text when
+# nothing matches (so new categories / URLs can be entered). Fails on Esc.
+pick() {
+    if ((MENU)); then
+        vm_pick -n "Bookmarks" -p "$1"
+    else
+        # --print-query: line 1 = typed text, line 2 = selection (if any)
+        local out rc
+        out=$(fzf --prompt "$1 > " --print-query --layout=reverse --height=50%)
+        rc=$?
+        case $rc in
+        0) sed -n 2p <<<"$out" ;;   # picked a line
+        1) head -n 1 <<<"$out" ;;   # no match: the typed text
+        *) return 1 ;;              # Esc / Ctrl-C: nothing
+        esac | grep .               # empty → fail, like Esc
+
+    fi
+}
+
+# rows: "category   url", categories padded to one width so the URLs line up
+# (vicinae's font is monospace). Categories never contain spaces, URLs neither,
+# so a row splits cleanly into first field = category, last field = url.
+list_rows() {
+    awk -F '::' '
+        NF >= 2 { n++; c[n] = $1; u[n] = $2; if (length($1) > w) w = length($1) }
+        END { fmt = "%-" w "s   %s\n"; for (i = 1; i <= n; i++) printf fmt, c[i], u[i] }
+    ' "$MARKS_FILE"
+}
+row_category() { awk '{ print $1 }' <<<"$1"; }
+row_url() { awk '{ print $NF }' <<<"$1"; }
+
+normalize_url() { # strip scheme and www. (the file stores bare host/path)
+    local u=$1
+    u="${u#http://}"
+    u="${u#https://}"
+    u="${u#www.}"
+    printf '%s' "$u"
+}
+
+copy_mark() {
+    local row=$1 url
+    url=$(row_url "$row")
+    [[ -n "$url" ]] || return 1
+    # typed text that matched nothing is not a bookmark: don't copy it
+    awk -F '::' -v u="$url" '$2 == u { f = 1 } END { exit !f }' "$MARKS_FILE" || return 1
+    printf '%s' "$url" | wl-copy || fail "Could not copy to clipboard"
+    info "URL copied to clipboard" "$url"
+}
+
+cmd_copy() {
+    local row
+    if ((MENU)); then
+        row=$({ printf '%s\n%s\n' "$ADD_ROW" "$REMOVE_ROW"; list_rows; } | pick "Search bookmarks") ||
+            return "$VM_BACK"
+        case "$row" in
+        "$ADD_ROW") vm_go cmd_add ;;
+        "$REMOVE_ROW") vm_go cmd_remove ;;
+        *) copy_mark "$row" || return "$VM_STAY" ;;
+        esac
+    else
+        row=$(list_rows | pick "Copy") || return "$VM_BACK"
+        copy_mark "$row"
+        return 0
+    fi
+}
+
+cmd_add() { # ask for the URL, then its category
+    local url clip
+    if ((MENU)); then
+        clip=$(wl-paste --no-newline 2>/dev/null | head -c 2000)
+        [[ "$clip" =~ ^https?://[^[:space:]]+$ ]] || clip=''
+        url=$(printf '' | vm_pick -n "Bookmarks" -p "URL to bookmark" -q "$clip") || return "$VM_BACK"
+    else
+        read -r -p "URL: " url || exit 0
+    fi
+    url=$(tr -d '[:space:]' <<<"$url")
+    [[ -n "$url" ]] || exit 0
+    vm_go add_category "$url"
+}
+
+add_category() { # URL — pick its category, then save
+    local url=$1 clean category existing
+    [[ "$url" =~ ^(https?://)?[^/[:space:]]+\.[^/[:space:]]+ ]] || fail "Not a valid URL" "$url"
+    clean=$(normalize_url "$url")
+
+    existing=$(awk -F '::' -v u="$clean" '$2 == u { print $1; exit }' "$MARKS_FILE")
+    [[ -z "$existing" ]] || fail "Already bookmarked" "$clean  (category: $existing)"
+
+    category=$(awk -F '::' 'NF >= 2 { print $1 }' "$MARKS_FILE" | sort -u |
+        pick "Category for $clean (pick or type new)") || return "$VM_BACK"
+    # no colons (field separator) or spaces (rows split on whitespace)
+    category=$(tr -d ':' <<<"$category" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/[[:space:]]\+/-/g')
+    [[ -n "$category" ]] || exit 0
+
+    printf '%s::%s\n' "$category" "$clean" >>"$MARKS_FILE" &&
+        sort -o "$MARKS_FILE" "$MARKS_FILE" ||
+        fail "Could not write $MARKS_FILE"
+    info "Bookmark added" "$clean  (category: $category)"
+    exit 0
+}
+
+cmd_remove() {
+    local row url category tmp
+    row=$(list_rows | pick "Remove bookmark") || return "$VM_BACK"
+    url=$(row_url "$row")
+    category=$(row_category "$row")
+    grep -qxF -- "$category::$url" "$MARKS_FILE" || { ((MENU)) && return "$VM_STAY"; fail "Not a bookmark" "$row"; }
+
+    cp -- "$MARKS_FILE" "$MARKS_FILE.bak"
+    tmp=$(mktemp) || fail "mktemp failed"
+    grep -vxF -- "$category::$url" "$MARKS_FILE" >"$tmp"
+    cat -- "$tmp" >"$MARKS_FILE" && rm -f -- "$tmp"
+    info "Bookmark removed" "$url  (category: $category)"
+    exit 0
+}
+
+# ------------------------------------------------------------------- main ---
+MENU=0 action=copy add_url=''
+while (($#)); do
+    case $1 in
+    -d | --dmenu) MENU=1 ;;
+    -a | --add)
+        action=add
+        # optional URL argument
+        if [[ $# -gt 1 && "$2" != -* ]]; then
+            add_url=$2
+            shift
+        fi
+        ;;
+    -r | --remove) action=remove ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+    esac
+    shift
+done
+
+[[ -f "$MARKS_FILE" ]] || fail "Bookmark file not found" "$MARKS_FILE"
+if ((MENU)); then
+    command -v vicinae >/dev/null || fail "vicinae not found"
+else
+    command -v fzf >/dev/null || fail "fzf not found"
+fi
+
+case $action in
+copy) vm_nav cmd_copy ;;
+add) # with a URL there is no URL screen to go back to: start at the category
+    if [[ -n "$add_url" ]]; then vm_nav add_category "$add_url"; else vm_nav cmd_add; fi ;;
+remove) vm_nav cmd_remove ;;
+esac
+exit 0

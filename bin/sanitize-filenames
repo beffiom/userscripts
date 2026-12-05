@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+bash -O extglob -c 'for f in *; do [ -f "$f" ] || continue; if [[ "$f" == *.* ]]; then b="${f%.*}"; e=".${f##*.}"; else b="$f"; e=""; fi; b="${b//[’‘]/\x27}"; b="${b//[“”｜\\\/:*?\"<>|]/ }"; b=$(printf "%s" "$b" | iconv -f UTF-8 -t ASCII//TRANSLIT//IGNORE 2>/dev/null | LC_ALL=C tr -cd "[:print:]"); b="${b//+( )/ }"; b="${b##+([ .])}"; b="${b%%+([ .])}"; [[ "${b^^}" =~ ^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$ ]] && b="_$b"; b="${b:0:200}"; b="${b%%+([ .])}"; [ -z "$b" ] && continue; n="$b$e"; [ "$f" != "$n" ] && mv -vn -- "$f" "$n"; done'

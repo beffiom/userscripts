@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# caffeine — keep the screen awake: blocks everything in swayidle (monitors
+# off, lock, suspend) for a while or until turned off.
+#
+# Works through the Wayland idle-inhibit protocol (wayinhibit). Nothing
+# depends on the init system: a detached "holder" process (setsid) owns the
+# inhibitor and ends it on time; its state is one file under $XDG_RUNTIME_DIR.
+set -uo pipefail
+
+# ------------------------------------------------------------------ config ---
+BAR_SIGNAL=8 # mangobar module "custom/caffeine" listens on SIGRTMIN+8
+# label|duration — the -d menu's choices ("" = until turned off)
+MENU_CHOICES=(
+    "Indefinitely|"
+    "30 minutes|30m"
+    "1 hour|1h"
+    "2 hours|2h"
+)
+ICON=$'\U000F0176' # nerd-font coffee (󰅶)
+
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/caffeine-$UID}/caffeine"
+STATE="$STATE_DIR/state"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+MENU=0
+
+usage() {
+    cat <<EOF
+caffeine — keep the screen awake (no dimming, screen-off, lock or suspend)
+
+Usage: caffeine [-d] [COMMAND | DURATION]
+
+  (nothing)     toggle: on until turned off, or off if it's on
+  DURATION      on for that long: 45 (minutes), 90m, 1h30m, 2h
+                (if already on, the time is replaced)
+
+Commands:
+  off           turn caffeine off
+  status        show whether it's on and for how long
+
+Options:
+  -d            open the vicinae menu
+  -h            show this help
+EOF
+}
+
+# ---------------------------------------------------------------- helpers ---
+now() { date +%s; }
+bar() { pkill -RTMIN+"$BAR_SIGNAL" -x mangobar 2>/dev/null || true; }
+say() { notify-send -a caffeine -u low "Caffeine" "$1"; }
+out() { if ((MENU)); then say "$1"; else printf '%s\n' "$1"; fi; }
+die() {
+    if ((MENU)); then notify-send -a caffeine -u normal "Caffeine" "$1"; else printf 'caffeine: %s\n' "$1" >&2; fi
+    exit 1
+}
+
+# parse_duration SPEC → seconds; bare number = minutes
+parse_duration() {
+    local spec total=0 n
+    spec=$(tr 'A-Z' 'a-z' <<<"$1" | tr -d ' ')
+    [[ "$spec" =~ ^([0-9]+[hms]?)+$ ]] || return 1
+    for n in $(grep -o '[0-9]\+[hms]\?' <<<"$spec"); do
+        case $n in
+        *h) total=$((total + 10#${n%h} * 3600)) ;;
+        *m) total=$((total + 10#${n%m} * 60)) ;;
+        *s) total=$((total + 10#${n%s})) ;;
+        *) total=$((total + 10#$n * 60)) ;;
+        esac
+    done
+    ((total > 0)) || return 1
+    echo "$total"
+}
+
+# short: 4320 → 1h12m, 2700 → 45m, 30 → 1m (rounded up to the minute)
+short() {
+    local m=$((($1 + 59) / 60))
+    if ((m >= 60)); then
+        if ((m % 60)); then printf '%dh%dm' $((m / 60)) $((m % 60)); else printf '%dh' $((m / 60)); fi
+    else
+        printf '%dm' "$m"
+    fi
+}
+
+find_inhibitor() {
+    local c
+    for c in "$HOME/.cargo/bin/wayinhibit" /usr/local/bin/wayinhibit /usr/bin/wayinhibit; do
+        [[ -x "$c" ]] && {
+            echo "$c"
+            return
+        }
+    done
+    command -v wayinhibit
+}
+
+# ------------------------------------------------------------------ state ---
+# state file: END \t TOKEN \t HOLDER_PID      (END = 0: until turned off)
+
+# owns PID TOKEN — PID is still this session's holder ("caffeine __hold
+# TOKEN"), so a recycled PID is never mistaken for it or signalled
+owns() {
+    [[ -n "$1" && -n "$2" ]] &&
+        { tr '\0' ' ' <"/proc/$1/cmdline"; } 2>/dev/null | grep -q -- " __hold $2"
+}
+
+# reap [KEEP_TOKEN] — kill inhibitors left by a holder that died without
+# cleaning up (e.g. kill -9). Only touches wayinhibit processes this script
+# started (they carry CAFFEINE_TOKEN in their environment).
+reap() {
+    local p tok
+    for p in $(pgrep -x wayinhibit); do
+        tok=$({ tr '\0' '\n' <"/proc/$p/environ"; } 2>/dev/null | sed -n 's/^CAFFEINE_TOKEN=//p')
+        [[ -n "$tok" && "$tok" != "${1-}" ]] && kill "$p" 2>/dev/null
+    done
+    return 0
+}
+
+# read_state → END, TOKEN, HOLDER; fails when caffeine is off
+read_state() {
+    END=0 TOKEN='' HOLDER=''
+    [[ -r "$STATE" ]] || return 1
+    IFS=$'\t' read -r END TOKEN HOLDER <"$STATE" || true
+    owns "$HOLDER" "$TOKEN" && return 0
+    [[ -n "$HOLDER" ]] || return 1 # being started right now
+    rm -f "$STATE" # holder is gone (killed, logout…): it's off
+    reap
+    return 1
+}
+
+write_state() {
+    mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+    printf '%s\t%s\t%s\n' "$@" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+}
+
+# ----------------------------------------------------------------- holder ---
+# Runs detached. Keeps wayinhibit alive while this session's token is in the
+# state file and its time isn't up; sleeps ≤30s at a time so it ends on time
+# after a suspend. Whatever ends it (time up, "off", replaced, SIGTERM), the
+# EXIT trap takes the inhibitor down with it.
+#
+# Sleeps run in the background + `wait`: bash puts off a signal's trap until a
+# foreground command ends, but `wait` returns at once, so "off" is instant.
+holder() {
+    local token=$1 inhibit child nap='' end timed=0
+    inhibit=$(find_inhibitor) || exit 1
+    CAFFEINE_TOKEN=$token "$inhibit" </dev/null >/dev/null 2>&1 &
+    child=$!
+    trap 'kill "$child" $nap 2>/dev/null' EXIT
+    trap 'exit 0' TERM INT HUP
+    snooze() {
+        sleep "$1" &
+        nap=$!
+        wait "$nap"
+        nap=''
+    }
+    while :; do
+        [[ -r "$STATE" ]] || exit 0
+        IFS=$'\t' read -r end tok _ <"$STATE" || exit 0
+        [[ "$tok" == "$token" ]] || exit 0 # turned off or replaced
+        kill -0 "$child" 2>/dev/null || {  # inhibitor died (compositor gone?)
+            rm -f "$STATE"
+            bar
+            exit 1
+        }
+        if ((end > 0)); then
+            timed=1
+            (($(now) >= end)) && break
+            snooze $((end - $(now) > 30 ? 30 : end - $(now)))
+        else
+            snooze 30
+        fi
+    done
+    rm -f "$STATE"
+    bar
+    ((timed)) && say "Caffeine off — the screen can sleep again"
+    exit 0
+}
+
+# --------------------------------------------------------------- commands ---
+cmd_on() { # SECONDS (0 = until turned off)
+    local secs=$1 end=0 token inhibit pid old_holder='' old_token=''
+    inhibit=$(find_inhibitor) || die "wayinhibit not found (cargo install wayinhibit)"
+    ((secs > 0)) && end=$(($(now) + secs))
+    read_state && old_holder=$HOLDER old_token=$TOKEN
+    token="$(now)$RANDOM"
+    write_state "$end" "$token" ""
+    setsid "$SELF" __hold "$token" </dev/null >/dev/null 2>&1 &
+    pid=$!
+    write_state "$end" "$token" "$pid"
+    # the old holder (if any) sees the new token and exits; don't wait for it
+    owns "$old_holder" "$old_token" && kill "$old_holder" 2>/dev/null
+    sleep 0.3
+    owns "$pid" "$token" || {
+        rm -f "$STATE"
+        bar
+        die "wayinhibit exited immediately"
+    }
+    bar
+    if ((end)); then
+        out "Caffeine on for $(short "$secs") (until $(date -d "@$end" +%H:%M))"
+    else
+        out "Caffeine on until you turn it off"
+    fi
+}
+
+cmd_off() {
+    read_state || {
+        out "Caffeine is already off"
+        return 0
+    }
+    rm -f "$STATE"
+    kill "$HOLDER" 2>/dev/null # owns() checked in read_state
+    reap                       # belt and braces: no inhibitor outlives "off"
+    bar
+    out "Caffeine off"
+}
+
+status_line() {
+    if ! read_state; then
+        echo "Caffeine is off"
+    elif ((END)); then
+        echo "Caffeine on — $(short $((END - $(now)))) left (until $(date -d "@$END" +%H:%M))"
+    else
+        echo "Caffeine on until you turn it off"
+    fi
+}
+
+# one line for mangobar; prints nothing when off
+cmd_bar() {
+    read_state || exit 0
+    if ((END)); then
+        local rem=$((END - $(now)))
+        ((rem > 0)) || exit 0
+        printf ' %s %s\n' "$(short "$rem")" "$ICON"
+    else
+        printf ' %s\n' "$ICON"
+    fi
+}
+
+# ------------------------------------------------------------ vicinae menu ---
+# Screens for lib/vmenu.sh: Esc closes (one level).
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+screen_main() {
+    local entries=() c choice secs
+    read_state && entries+=("Turn off")
+    for c in "${MENU_CHOICES[@]}"; do entries+=("${c%%|*}"); done
+    choice=$(printf '%s\n' "${entries[@]}" |
+        vm_pick -n "Caffeine" -p "Pick, or type a time (45, 1h30m)" -s "$(status_line)") ||
+        return "$VM_BACK"
+    [[ "$choice" == "Turn off" ]] && {
+        cmd_off
+        return
+    }
+    for c in "${MENU_CHOICES[@]}"; do
+        [[ "$choice" == "${c%%|*}" ]] || continue
+        if [[ -z "${c#*|}" ]]; then cmd_on 0; else cmd_on "$(parse_duration "${c#*|}")"; fi
+        return
+    done
+    secs=$(parse_duration "$choice") || {
+        say "“$choice” isn't a time — try 45, 90m or 1h30m"
+        return "$VM_STAY"
+    }
+    cmd_on "$secs"
+}
+
+# ------------------------------------------------------------------- main ---
+[[ "${1:-}" == __hold ]] && holder "${2:?}"
+
+args=()
+for a in "$@"; do
+    case $a in
+    -d | --dmenu) MENU=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+if ((MENU)); then
+    command -v "${VICINAE_BIN:-vicinae}" >/dev/null || die "vicinae not found"
+    vm_nav screen_main
+    exit 0
+fi
+
+case "${1:-}" in
+"") if read_state; then cmd_off; else cmd_on 0; fi ;;
+off | stop) cmd_off ;;
+on) cmd_on "$(parse_duration "${2:-}" || echo 0)" ;;
+status) status_line ;;
+bar) cmd_bar ;;
+help) usage ;;
+*)
+    secs=$(parse_duration "$1") || die "not a time: '$1' (try 45, 90m, 1h30m)"
+    cmd_on "$secs"
+    ;;
+esac

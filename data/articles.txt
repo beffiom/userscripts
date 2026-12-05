@@ -1,0 +1,55 @@
+# articles: one feed per line
+#   blog title:::author:::feed:::language   (kept A to Z by blog title)
+# blog title: the articles' feed field, which names readmd --epub's book; author: the articles' author (whatever the site says)
+# and their download folder (ARTICLES_DIR/author); feed: its RSS, Atom or JSON Feed address; language: the feed's own (empty: en).
+# Paged back to the first post (articles refresh, or a feed's page): a feed's rel="next" pages (e.g. HEY World), Substack's archive,
+# WordPress's API, else the site's sitemap with its archive page's titles and dates; a journal on one page (Ran Prieur) by its archive.
+Alex Danco's Newsletter:::Alex Danco:::https://danco.substack.com/feed:::en
+anirudh's Blog:::anirudh:::https://anirudh.fi/blog/feed.xml:::en
+Annoying Technology:::Annoying Technology:::https://annoying.technology/index.xml:::en
+bneil:::Ben Neil:::https://bneil.me/index.xml:::en
+Cafélog:::Tom:::https://cafelog.fr/feed:::en
+Clean Coder Blog:::Uncle Bob Martin:::https://blog.cleancoder.com/atom.xml:::en
+Dan Cohen's Newsletter:::Dan Cohen:::https://dancohen.org/feed/:::en
+dan's feed:::danluu:::https://danluu.com/atom.xml:::en
+Efficiency Is Everything:::Michael Kirk:::https://efficiencyiseverything.com/feed:::en
+Einzelgänger:::Einzelgänger:::https://journeyofideas.substack.com/feed:::en
+elly's posts:::ellyloel:::https://ellyloel.com/feed.rss:::en
+Essays:::Paul Graham:::https://raw.githubusercontent.com/olshansk/pgessays-rss/main/feed.xml:::en
+Explore v. Exploit:::Niklas Weber:::https://nklswbr.substack.com/feed:::en
+Field Notes:::Ricardo Sanchez:::https://rcrdo.com/feed/rss/:::en
+fs blog:::Farnam Street:::https://fs.blog/feed/:::en
+Go With The Flow:::Andrea Contino:::https://contino.com/feed:::en
+hey world:::dhh:::https://world.hey.com/dhh/feed.atom:::en
+joarvarndt:::Joar von Arndt:::https://joarvarndt.se/rss.xml:::en
+joelchrono's blog:::joelchrono:::https://joelchrono.xyz/feed.xml:::en
+John Gerace's Writings:::John Gerace:::https://www.johngerace.com/feed.xml:::en
+jvns:::Julia Evans:::https://jvns.ca/atom.xml:::en
+lagomorph:::Alex Spezowka:::https://lagomor.ph/posts/index.xml:::en
+levels.io:::Pieter Levels:::https://levels.io/rss:::en
+Luke Smith's Writings:::Luke Smith:::https://lukesmith.xyz/index.xml:::en
+Medial Toys:::Makuraryu:::https://medialtoys.substack.com/feed:::en
+Melting Asphalt:::Kevin Simler:::https://meltingasphalt.com/feed/:::en
+Mr. Money Mustache:::Peter Adeney:::https://mrmoneymustache.com/feed/:::en
+My Plastic-Free Life:::Beth Terry:::https://myplasticfreelife.com/feed/:::en
+ranprieur.com:::Ran Prieur:::https://ranprieur.com/feed.php:::en
+Raptitude:::David Cain:::https://www.raptitude.com/feed/:::en
+Renaissance Design:::Chris:::https://renaissance-design.net/feed/:::en
+Somewhere in Japan:::David R Munson:::https://somewherein.jp/feed/:::en
+Study Hacks Blog:::Cal Newport:::https://calnewport.com/feed/:::en
+tynan's feed:::Tynan:::https://tynan.com/feed:::en
+Wall Street Playboys:::Wall Street Playboys:::https://wallstreetpbs.com/index.xml:::en
+Zen Habits:::Leo Babuta:::https://zenhabits.net/index.xml:::en
+
+[discover]
+# name:::address:::only (kept A to Z by name; articles discover picks from these). The sites articles reads: news.ycombinator.com,
+# lobste.rs (the day's top), tildes.net (a listing: ?order=votes&period=1d, 7d, all), brutalist.report (a topic, its last 24 hours;
+# only: the sources kept, as it names them, comma-separated), aldaily.com (Articles of Note), indieblog.page (its blogs' newest posts)
+Arts & Letters Daily:::https://www.aldaily.com/articles-of-note/
+Brutalist Report: Business:::https://brutalist.report/topic/business:::Zero Hedge, FastCompany
+Hacker News:::https://news.ycombinator.com
+indieblog.page:::https://indieblog.page/all
+Lobsters:::https://lobste.rs
+Tildes (24 hours):::https://tildes.net/?order=votes&period=1d
+Tildes (7 days):::https://tildes.net/?order=votes&period=7d
+Tildes (all time):::https://tildes.net/?order=votes&period=all

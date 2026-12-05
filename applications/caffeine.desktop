@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Caffeine
+Comment=Keep the screen awake for a while or until turned off
+Exec=/home/beffiom/.config/userscripts/bin/caffeine -d
+Icon=/home/beffiom/.config/userscripts/share/icons/caffeine.png
+Terminal=false
+Categories=Utility;
+Keywords=caffeine;coffee;awake;inhibit;idle;sleep;screensaver;dpms;

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# osd: change the volume, the mic or the screen's brightness, then show it as a notification: its icon over a bar
+# (mako's [app-name=osd] style; a new one replaces the last). Without a change, only shows it.
+#   osd volume [up|down|mute]   osd mic [mute]   osd brightness [up|down]
+set -u
+
+STEP=5          # percent a step
+MAX_VOLUME=1.0  # 1.0 = 100%
+TIMEOUT=1500    # ms on screen
+
+sink=@DEFAULT_AUDIO_SINK@ source=@DEFAULT_AUDIO_SOURCE@
+case "${1:-} ${2:-}" in
+"volume up") wpctl set-mute "$sink" 0 && wpctl set-volume -l "$MAX_VOLUME" "$sink" "$STEP%+" ;;
+"volume down") wpctl set-volume "$sink" "$STEP%-" ;;
+"volume mute") wpctl set-mute "$sink" toggle ;;
+"mic mute") wpctl set-mute "$source" toggle ;;
+"brightness up") brightnessctl -q set "$STEP%+" ;;
+"brightness down") brightnessctl -q set "$STEP%-" ;;
+"volume " | "mic " | "brightness ") ;;
+*)
+    echo "usage: osd volume [up|down|mute] | osd mic [mute] | osd brightness [up|down]" >&2
+    exit 64
+    ;;
+esac
+
+# "Volume: 0.45 [MUTED]" -> 45 and whether it's muted
+read_vol() { wpctl get-volume "$1" | awk '{ printf "%d %s", $2 * 100 + 0.5, ($3 == "[MUTED]") }'; }
+case "$1" in
+volume)
+    read -r v muted < <(read_vol "$sink")
+    if ((muted)); then icon="󰝟"; elif ((v < 50)); then icon="󰖀"; else icon="󰕾"; fi
+    ;;
+mic)
+    read -r v muted < <(read_vol "$source")
+    if ((muted)); then icon="󰍭"; else icon="󰍬"; fi
+    ;;
+brightness)
+    v=$(brightnessctl -m | cut -d, -f4 | tr -d %)
+    icon="󰃠"
+    ;;
+esac
+
+((${muted:-0})) && v=0 # (an empty bar: nothing is heard)
+id_file="${XDG_RUNTIME_DIR:-/tmp}/osd.id" # (the last one replaced, not a new one: mako would stack them, "(2)", "(3)")
+notify-send -p -r "$(cat "$id_file" 2>/dev/null || echo 0)" -a osd -h "int:value:$v" -t "$TIMEOUT" "$icon" >"$id_file.part" &&
+    mv "$id_file.part" "$id_file"

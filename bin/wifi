@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# wifi — Wi-Fi through NetworkManager (nmcli), from the CLI or a vicinae menu.
+# No root needed: NetworkManager lets the logged-in user manage Wi-Fi.
+set -uo pipefail
+
+usage() {
+    cat <<EOF
+wifi — scan, connect and manage Wi-Fi (NetworkManager)
+
+Usage: wifi [-d] [COMMAND]
+
+Commands:
+  status            current network and signal (default)
+  list              networks in range (rescans)
+  connect SSID      connect; asks for the password if the network is new
+  disconnect        disconnect and stay disconnected
+  saved             saved networks
+  forget SSID       delete a saved network
+  on | off          turn the Wi-Fi radio on or off
+  restart           turn the radio off and on again
+
+Options:
+  -d                open the vicinae menu
+  -h                show this help
+
+Passwords are typed into a hidden prompt and handed to NetworkManager on
+stdin, never as a command-line argument.
+EOF
+}
+
+# nerd-font glyphs for the menu
+G_SIG=($'\U000F091F' $'\U000F0922' $'\U000F0925' $'\U000F0928') # weak → strong
+G_LOCK=$'\U000F033E'
+G_ON='●'
+
+MENU=0
+
+# ---------------------------------------------------------------- helpers ---
+say() { notify-send -a wifi -u low "Wi-Fi" "$1"; }
+out() { if ((MENU)); then say "$1"; else printf '%s\n' "$1"; fi; }
+fail() {
+    if ((MENU)); then notify-send -a wifi -u normal "Wi-Fi" "$1"; else printf 'wifi: %s\n' "$1" >&2; fi
+    exit 1
+}
+
+# nmcli -t escapes ':' as '\:' and '\' as '\\'. tsplit turns a terse line
+# into fields separated by \x1f (unit separator), unescaped.
+tsplit() {
+    local s=$1
+    s=${s//\\\\/$'\x1e'}
+    s=${s//\\:/$'\x1d'}
+    s=${s//:/$'\x1f'}
+    s=${s//$'\x1d'/:}
+    s=${s//$'\x1e'/\\}
+    printf '%s' "$s"
+}
+
+iface() { nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2 == "wifi" { print $1; exit }'; }
+radio_on() { [[ "$(nmcli radio wifi 2>/dev/null)" == enabled ]]; }
+
+active_ssid() { # SSID of the current connection, if any
+    local line u ssid
+    while IFS= read -r line; do
+        IFS=$'\x1f' read -r u ssid <<<"$(tsplit "$line")"
+        [[ "$u" == '*' && -n "$ssid" ]] && {
+            printf '%s' "$ssid"
+            return 0
+        }
+    done < <(nmcli -t -f IN-USE,SSID device wifi list --rescan no 2>/dev/null)
+    return 1
+}
+
+# saved wifi profiles: fills SAVED_NAME[] and SAVED_SSID[name]
+declare -A SAVED_SSID=()
+SAVED_NAME=()
+load_saved() {
+    local line name type
+    SAVED_NAME=()
+    SAVED_SSID=()
+    while IFS= read -r line; do
+        IFS=$'\x1f' read -r name type <<<"$(tsplit "$line")"
+        [[ "$type" == 802-11-wireless ]] || continue
+        SAVED_NAME+=("$name")
+        SAVED_SSID[$name]=$(tsplit "$(nmcli -g 802-11-wireless.ssid connection show id "$name" 2>/dev/null)")
+    done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null)
+}
+
+profile_for() { # SSID → name of the saved profile for it
+    local n
+    ((${#SAVED_NAME[@]})) || load_saved
+    for n in "${SAVED_NAME[@]}"; do
+        [[ "${SAVED_SSID[$n]}" == "$1" ]] && {
+            printf '%s' "$n"
+            return 0
+        }
+    done
+    return 1
+}
+
+# networks in range, strongest first, one entry per SSID:
+# fills NETS[] and NET_SIG[ssid], NET_SEC[ssid], NET_USE[ssid]
+declare -A NET_SIG=() NET_SEC=() NET_USE=()
+NETS=()
+scan() { # rescan mode: yes | auto | no
+    local line u sig sec ssid
+    NET_SIG=() NET_SEC=() NET_USE=()
+    NETS=()
+    while IFS= read -r line; do
+        IFS=$'\x1f' read -r u sig sec ssid <<<"$(tsplit "$line")"
+        [[ -n "$ssid" ]] || continue # hidden networks have no SSID
+        if [[ -z "${NET_SIG[$ssid]+x}" ]]; then
+            NET_SIG[$ssid]=$sig NET_SEC[$ssid]=$sec NET_USE[$ssid]=''
+        elif [[ "$sig" -gt "${NET_SIG[$ssid]}" ]]; then
+            NET_SIG[$ssid]=$sig NET_SEC[$ssid]=$sec
+        fi
+        [[ "$u" == '*' ]] && NET_USE[$ssid]=1
+    done < <(nmcli -t -f IN-USE,SIGNAL,SECURITY,SSID device wifi list --rescan "$1" 2>/dev/null)
+    mapfile -t NETS < <(for ssid in "${!NET_SIG[@]}"; do printf '%s\t%s\n' "${NET_SIG[$ssid]}" "$ssid"; done |
+        sort -t $'\t' -k1,1nr | cut -f2-)
+}
+
+sec_label() { # nmcli SECURITY → short label
+    case "$1" in
+    '' | --) echo open ;;
+    *802.1X*) echo enterprise ;;
+    *WPA3* | *WPA2* | *WPA1* | *WEP*) echo "${1##* }" ;; # strongest is listed last
+    *) echo "$1" ;;
+    esac
+}
+
+sig_glyph() {
+    local s=$1
+    if ((s >= 75)); then echo "${G_SIG[3]}"; elif ((s >= 50)); then echo "${G_SIG[2]}"; elif ((s >= 25)); then echo "${G_SIG[1]}"; else echo "${G_SIG[0]}"; fi
+}
+
+ask_password() { # SSID → password on stdout
+    local pw
+    if ((MENU)); then
+        pw=$(printf '' | vicinae dmenu --password -n "Wi-Fi" -p "Password for $1" -s "Password" 2>/dev/null) || return 1
+    else
+        read -r -s -p "Password for $1: " pw </dev/tty || return 1
+        echo >&2
+    fi
+    [[ -n "$pw" ]] || return 1
+    printf '%s' "$pw"
+}
+
+# --------------------------------------------------------------- commands ---
+cmd_status() {
+    radio_on || {
+        out "Wi-Fi is off"
+        return 0
+    }
+    local ssid
+    if ssid=$(active_ssid); then
+        scan no
+        out "Connected to $ssid (${NET_SIG[$ssid]:-?}%)"
+    else
+        out "Not connected"
+    fi
+}
+
+cmd_list() {
+    radio_on || fail "Wi-Fi is off (wifi on)"
+    scan yes
+    ((${#NETS[@]})) || {
+        echo "No networks found"
+        return 0
+    }
+    local s mark
+    for s in "${NETS[@]}"; do
+        mark=' '
+        [[ -n "${NET_USE[$s]}" ]] && mark='*'
+        printf '%s %3s%%  %-10s %s\n' "$mark" "${NET_SIG[$s]}" "$(sec_label "${NET_SEC[$s]}")" "$s"
+    done
+}
+
+# up_profile NAME SSID — activate a saved profile
+up_profile() {
+    ((MENU)) && say "Connecting to $2…"
+    if nmcli --wait 45 connection up id "$1" >/dev/null 2>&1; then
+        out "Connected to $2"
+    else
+        fail "Could not connect to $2"
+    fi
+}
+
+# connect_new SSID PASSWORD KEYMGMT [hidden] — new profile, password via stdin
+# (never on a command line); a failed connection removes the profile again
+connect_new() {
+    local ssid=$1 pw=$2 keymgmt=$3 hidden=${4:-no}
+    if [[ -n "$pw" ]]; then
+        nmcli connection add type wifi con-name "$ssid" ssid "$ssid" 802-11-wireless.hidden "$hidden" \
+            wifi-sec.key-mgmt "$keymgmt" >/dev/null 2>&1 || fail "Could not create a profile for $ssid"
+        printf 'set 802-11-wireless-security.psk %s\nsave persistent\nquit\n' "$pw" |
+            nmcli connection edit id "$ssid" >/dev/null 2>&1
+    else
+        nmcli connection add type wifi con-name "$ssid" ssid "$ssid" 802-11-wireless.hidden "$hidden" \
+            >/dev/null 2>&1 || fail "Could not create a profile for $ssid"
+    fi
+    ((MENU)) && say "Connecting to $ssid…"
+    if nmcli --wait 45 connection up id "$ssid" >/dev/null 2>&1; then
+        out "Connected to $ssid"
+    else
+        nmcli connection delete id "$ssid" >/dev/null 2>&1 # don't keep a bad password
+        fail "Could not connect to $ssid — wrong password?"
+    fi
+}
+
+valid_psk() { ((${#1} >= 8 && ${#1} <= 63)); }
+
+keymgmt_for() { # nmcli SECURITY → key-mgmt
+    if [[ "$1" == *WPA3* && "$1" != *WPA2* ]]; then echo sae; else echo wpa-psk; fi
+}
+
+# connect_check SSID — sets C_KIND to saved|open|psk (or fails for unsupported)
+connect_check() {
+    local ssid=$1 label
+    radio_on || fail "Wi-Fi is off"
+    if C_NAME=$(profile_for "$ssid"); then
+        C_KIND=saved
+        return
+    fi
+    [[ -n "${NET_SIG[$ssid]+x}" ]] || scan auto
+    [[ -n "${NET_SIG[$ssid]+x}" ]] || fail "“$ssid” is not in range"
+    label=$(sec_label "${NET_SEC[$ssid]}")
+    case "$label" in
+    open) C_KIND=open ;;
+    enterprise) fail "$ssid uses 802.1X (enterprise) login, which this script doesn't handle" ;;
+    WEP) fail "$ssid uses WEP, which this script doesn't handle" ;;
+    *) C_KIND=psk ;;
+    esac
+}
+
+connect_open() {
+    ((MENU)) && say "Connecting to $1…"
+    nmcli --wait 45 device wifi connect "$1" >/dev/null 2>&1 || fail "Could not connect to $1"
+    out "Connected to $1"
+}
+
+cmd_connect() { # CLI
+    local ssid=$1 pw
+    [[ -n "$ssid" ]] || fail "usage: wifi connect SSID"
+    connect_check "$ssid"
+    case $C_KIND in
+    saved) up_profile "$C_NAME" "$ssid" ;;
+    open) connect_open "$ssid" ;;
+    psk)
+        pw=$(ask_password "$ssid") || exit 0
+        valid_psk "$pw" || fail "A WPA password is 8–63 characters"
+        connect_new "$ssid" "$pw" "$(keymgmt_for "${NET_SEC[$ssid]}")"
+        ;;
+    esac
+}
+
+cmd_disconnect() {
+    local ssid dev
+    ssid=$(active_ssid) || {
+        out "Not connected"
+        return 0
+    }
+    dev=$(iface)
+    nmcli device disconnect "$dev" >/dev/null 2>&1 || fail "Could not disconnect"
+    out "Disconnected from $ssid"
+}
+
+cmd_saved() {
+    load_saved
+    ((${#SAVED_NAME[@]})) || {
+        echo "No saved networks"
+        return 0
+    }
+    printf '%s\n' "${SAVED_NAME[@]}" | sort -f
+}
+
+cmd_forget() {
+    local ssid=$1 name
+    [[ -n "$ssid" ]] || fail "usage: wifi forget SSID"
+    name=$(profile_for "$ssid") || name=$ssid
+    nmcli connection delete id "$name" >/dev/null 2>&1 || fail "No saved network “$ssid”"
+    out "Forgot $ssid"
+}
+
+cmd_radio() { # on | off
+    nmcli radio wifi "$1" >/dev/null 2>&1 || fail "Could not turn Wi-Fi $1"
+    out "Wi-Fi turned $1"
+}
+
+cmd_restart() {
+    nmcli radio wifi off >/dev/null 2>&1 || fail "Could not turn Wi-Fi off"
+    sleep 2
+    nmcli radio wifi on >/dev/null 2>&1 || fail "Could not turn Wi-Fi back on"
+    out "Wi-Fi restarted"
+}
+
+# ------------------------------------------------------------ vicinae menu ---
+# Screens for lib/vmenu.sh: Esc goes back one screen.
+. "$HOME/.config/userscripts/lib/vmenu.sh" || exit 1
+
+pick() { vm_pick -n "Wi-Fi" -p "$1" -s "$2"; } # placeholder, section title
+ask() { printf '' | pick "$@"; }                 # free text, no list
+
+screen_main() {
+    local entries=() title choice ssid=''
+    if radio_on; then
+        if ssid=$(active_ssid); then
+            scan no
+            title="Connected to $ssid (${NET_SIG[$ssid]:-?}%)"
+        else
+            title="Not connected"
+        fi
+        entries=("Networks" "Saved networks")
+        [[ -n "$ssid" ]] && entries+=("Disconnect")
+        entries+=("Connect to hidden network…" "Turn Wi-Fi off" "Restart Wi-Fi")
+    else
+        title="Wi-Fi is off"
+        entries=("Turn Wi-Fi on" "Saved networks")
+    fi
+    choice=$(printf '%s\n' "${entries[@]}" | pick "Wi-Fi" "$title") || return "$VM_BACK"
+    case "$choice" in
+    "Networks") vm_go screen_networks ;;
+    "Saved networks") vm_go screen_saved ;;
+    "Disconnect") cmd_disconnect ;;
+    "Connect to hidden network…") vm_go screen_hidden ;;
+    "Turn Wi-Fi off") cmd_radio off ;;
+    "Turn Wi-Fi on") cmd_radio on ;;
+    "Restart Wi-Fi") cmd_restart ;;
+    esac
+}
+
+SCANNED=0
+screen_networks() {
+    if ((SCANNED)); then scan no; else
+        say "Scanning…"
+        scan yes
+        SCANNED=1
+    fi
+    ((${#NETS[@]})) || fail "No networks found"
+    load_saved
+    local -A row_ssid=()
+    local rows=() s mark lock saved row choice
+    for s in "${NETS[@]}"; do
+        mark=' '
+        [[ -n "${NET_USE[$s]}" ]] && mark=$G_ON
+        lock=' '
+        [[ "$(sec_label "${NET_SEC[$s]}")" != open ]] && lock=$G_LOCK
+        saved=''
+        profile_for "$s" >/dev/null && saved='  (saved)'
+        row=$(printf '%s %s %3s%%  %s  %s%s' "$mark" "$(sig_glyph "${NET_SIG[$s]}")" "${NET_SIG[$s]}" "$lock" "$s" "$saved")
+        rows+=("$row")
+        row_ssid[$row]=$s
+    done
+    choice=$(printf '%s\n' "${rows[@]}" | pick "Pick a network" "Networks ({count})") || return "$VM_BACK"
+    [[ -n "${row_ssid[$choice]+x}" ]] || return "$VM_STAY"
+    s=${row_ssid[$choice]}
+    if [[ -n "${NET_USE[$s]}" ]]; then
+        out "Already connected to $s"
+        return
+    fi
+    connect_check "$s"
+    case $C_KIND in
+    saved) up_profile "$C_NAME" "$s" ;;
+    open) connect_open "$s" ;;
+    psk) vm_go screen_password "$s" ;;
+    esac
+}
+
+screen_password() { # SSID
+    local pw
+    pw=$(printf '' | vm_pick --password -n "Wi-Fi" -p "Password for $1" -s "Password") || return "$VM_BACK"
+    valid_psk "$pw" || {
+        say "A WPA password is 8–63 characters"
+        return "$VM_STAY"
+    }
+    connect_new "$1" "$pw" "$(keymgmt_for "${NET_SEC[$1]:-}")"
+}
+
+screen_saved() {
+    load_saved
+    ((${#SAVED_NAME[@]})) || fail "No saved networks"
+    local active='' n choice
+    active=$(active_ssid) || true
+    choice=$(for n in "${SAVED_NAME[@]}"; do
+        if [[ -n "$active" && "${SAVED_SSID[$n]}" == "$active" ]]; then echo "$G_ON $n"; else echo "  $n"; fi
+    done | sort -f -k2 | pick "Pick a saved network" "Saved networks ({count})") || return "$VM_BACK"
+    n=${choice:2}
+    [[ -n "${SAVED_SSID[$n]+x}" ]] || return "$VM_STAY"
+    vm_go screen_saved_item "$n"
+}
+
+screen_saved_item() { # profile name
+    local action
+    load_saved
+    [[ -n "${SAVED_SSID[$1]+x}" ]] || return "$VM_BACK" # forgotten meanwhile
+    action=$(printf 'Connect\nForget\n' | pick "$1" "Saved network") || return "$VM_BACK"
+    case "$action" in
+    Connect) up_profile "$1" "${SAVED_SSID[$1]}" ;;
+    Forget) vm_go screen_forget "$1" ;;
+    esac
+}
+
+screen_forget() { # profile name
+    [[ "$(printf 'No\nYes\n' | pick "Forget $1? Its password will be deleted." "Confirm")" == Yes ]] ||
+        return "$VM_BACK"
+    cmd_forget "${SAVED_SSID[$1]:-$1}"
+}
+
+screen_hidden() {
+    local ssid
+    ssid=$(ask "Network name (SSID)" "Hidden network") || return "$VM_BACK"
+    vm_go screen_hidden_password "$ssid"
+}
+
+screen_hidden_password() { # SSID
+    local pw open="Open network (no password)"
+    pw=$(printf '%s\n' "$open" | vm_pick --password -n "Wi-Fi" -p "Password for $1" -s "Password") ||
+        return "$VM_BACK"
+    if [[ "$pw" == "$open" ]]; then
+        connect_new "$1" "" "" yes
+        return
+    fi
+    valid_psk "$pw" || {
+        say "A WPA password is 8–63 characters"
+        return "$VM_STAY"
+    }
+    connect_new "$1" "$pw" wpa-psk yes
+}
+
+menu_main() {
+    command -v vicinae >/dev/null || fail "vicinae not found"
+    vm_nav screen_main
+    return 0
+}
+
+# ------------------------------------------------------------------- main ---
+command -v nmcli >/dev/null || fail "nmcli not found (NetworkManager)"
+
+args=()
+for a in "$@"; do
+    case $a in
+    -d) MENU=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 1
+        ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+if ((MENU)); then
+    menu_main
+    exit 0
+fi
+
+case "${1:-status}" in
+status) cmd_status ;;
+list | scan) cmd_list ;;
+connect) cmd_connect "${2:-}" ;;
+disconnect) cmd_disconnect ;;
+saved) cmd_saved ;;
+forget) cmd_forget "${2:-}" ;;
+on) cmd_radio on ;;
+off) cmd_radio off ;;
+restart) cmd_restart ;;
+help) usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

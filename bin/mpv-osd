@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -u
+
+PLAYER="${PLAYER:-mpv}"
+ICON_PLAY=""
+ICON_PAUSE=""
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}"
+LABEL_FILE="${LABEL_FILE:-$RUNDIR/mpv-label}"
+TITLE_MAX=25 # characters; longer ones are cut and end in …
+ARTIST_MAX=25
+COVER_PX=76 # the cover's height: the text's 3 lines (16pt + 14pt + 14pt); its longest side, so a wide cover is shorter
+TITLE_PX=13 # a character's width on the title line (JetBrains Mono, 16pt: 0.6 × 21.3 px)
+ARTIST_PX=11 # on the artist line (14pt)
+
+playerctl -p "$PLAYER" play-pause 2>/dev/null
+sleep 0.05
+
+status=$(playerctl -p "$PLAYER" status 2>/dev/null) || exit 0
+case "$status" in
+Playing) ICON="$ICON_PLAY" ;;
+Paused) ICON="$ICON_PAUSE" ;;
+*) exit 0 ;;
+esac
+
+# Read path (line 1) and formatted label (line 2) from mpv-label
+label_path=""
+label=""
+if [ -r "$LABEL_FILE" ]; then
+    {
+        IFS= read -r label_path || true
+        IFS= read -r label || true
+    } <"$LABEL_FILE"
+fi
+
+if [ -z "$label" ]; then
+    label=$(playerctl -p "$PLAYER" metadata --format '{{artist}} - {{title}}' 2>/dev/null)
+    [ -z "$label" ] && label="Unknown Artist - No media"
+fi
+
+label=${label//$'\r'/}
+label=${label//$'\n'/ }
+
+# Split "Artist - Title"
+if [[ "$label" == *" - "* ]]; then
+    artist="${label%% - *}"
+    title="${label#* - }"
+else
+    artist=""
+    title="$label"
+fi
+
+# Strip featuring credits from title: "(feat. X)", "[ft. X]", "(featuring X (UK))", "feat. X". playlistmanager cuts long
+# labels to 70 characters + " ...", which can end inside the credit: an unclosed one runs to the end. (A backslash is
+# literal inside [...] in sed, so brackets are matched as [([] and [])].) A bare "Feat" without its dot is left alone.
+title=$(printf '%s' "$title" | sed -E 's/[[:space:]]*[([](feat|ft|featuring)\.?[[:space:]]([^][()]|\([^()]*\))*([])]|$)//gI; s/[[:space:]]+(feat\.|ft\.|featuring)[[:space:]].*$//I')
+
+# One line each: cut to the cap, ending in … (playlistmanager's own " ..." on a long label taken off first)
+cap() {
+    local s=${1% ...}
+    ((${#s} > $2)) && s="${s:0:$2-1}" && s="${s% }…"
+    printf '%s' "$s"
+}
+title=$(cap "$title" "$TITLE_MAX")
+artist=$(cap "$artist" "$ARTIST_MAX")
+
+esc_pango() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
+safe_title=$(esc_pango "$title")
+safe_artist=$(esc_pango "$artist")
+
+# Three lines, centred beside the cover (mako's text-alignment): the title, the artist, the play/pause glyph in orange
+glyph="<span foreground=\"#cc5f24\">$ICON</span>"
+if [ -n "$safe_artist" ]; then
+    printf -v body '<b>%s</b>\n<span foreground="#999999" size="14000">%s</span>\n%s' "$safe_title" "$safe_artist" "$glyph"
+else
+    printf -v body '<b>%s</b>\n%s' "$safe_title" "$glyph"
+fi
+
+# Resolve cover art from line 1 ($label_path) or mpris:artUrl
+art_path=""
+art_url=$(playerctl -p "$PLAYER" metadata mpris:artUrl 2>/dev/null)
+if [[ "$art_url" == file://* ]]; then
+    u="${art_url#file://}"
+    art_path=$(printf '%b' "${u//%/\\x}")
+elif [[ "$art_url" == data:image/*\;base64,* ]]; then # (mpv's own: the file's embedded picture, already read)
+    printf '%s' "${art_url#*;base64,}" | base64 -d >"$RUNDIR/mpv-osd-art" 2>/dev/null && art_path="$RUNDIR/mpv-osd-art"
+fi
+
+if [ ! -f "$art_path" ] && [ -n "$label_path" ] && [ -f "$label_path" ]; then
+    media_dir=$(dirname "$label_path")
+    for img in cover.jpg cover.png cover.webp folder.jpg folder.png front.jpg; do
+        if [ -f "$media_dir/$img" ]; then
+            art_path="$media_dir/$img"
+            break
+        fi
+    done
+
+    if [ ! -f "$art_path" ]; then
+        tmp_art="$RUNDIR/mpv-osd-cover.jpg"
+        # (at most 2 s: on a long file without a picture ffmpeg reads it all, 13 s for an hour of opus, and every
+        # press waited for it)
+        if timeout 2 ffmpeg -y -loglevel error -i "$label_path" -an -vcodec mjpeg -frames:v 1 "$tmp_art" 2>/dev/null && [ -s "$tmp_art" ]; then
+            art_path="$tmp_art"
+        fi
+    fi
+fi
+
+# The box's width, tight around the text: its longest line in pixels (each line's characters × its font's width), the
+# padding either side (2 × 24 px, mako's osd-center) and a little slack; with a cover, it and the room mako keeps
+# beside it (64 px: found by trying, 40 wraps the title, 56 fits)
+cols() { printf '%s' "$1" | wc -L; } # (columns, not characters: ペルソナ takes 8, else the box is too narrow and it wraps)
+width=$(($(cols "$title") * TITLE_PX))
+(($(cols "$artist") * ARTIST_PX > width)) && width=$(($(cols "$artist") * ARTIST_PX))
+width=$((width + 48 + 16))
+icon_args=()
+if [ -f "$art_path" ]; then
+    width=$((width + COVER_PX + 48))
+    icon_args=(-i "$art_path")
+fi
+((width < 160)) && width=160
+((width > 1050)) && width=1050
+
+# (into mako's [app-name=osd-center summary=mpv]: it needs its width= and max-icon-size= lines for these to land)
+sed -i -e "/^\[app-name=osd-center summary=mpv\]/,/^\[/ { s/^width=.*/width=$width/; s/^max-icon-size=.*/max-icon-size=$COVER_PX/ }" \
+    ~/.config/mako/config
+makoctl reload
+
+# (the last one replaced, not a new one: mako would stack them, "(2)", "(3)")
+id_file="$RUNDIR/mpv-osd.id"
+notify-send -p -r "$(cat "$id_file" 2>/dev/null || echo 0)" -a osd-center -t 2000 "${icon_args[@]}" "mpv" "$body" >"$id_file.part" &&
+    mv "$id_file.part" "$id_file"

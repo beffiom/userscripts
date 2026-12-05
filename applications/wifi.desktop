@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi
+Comment=Connect to and manage Wi-Fi networks
+Exec=/home/beffiom/.config/userscripts/bin/wifi -d
+Icon=/home/beffiom/.config/userscripts/share/icons/wifi.png
+Terminal=false
+Categories=Utility;
+Keywords=wifi;wi-fi;wireless;network;wlan;internet;

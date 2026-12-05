@@ -1,0 +1,15 @@
+# editor/runtime leftovers
+*.bak
+__pycache__/
+
+# old scripts and their data: kept here, not versioned
+archive/
+
+# rebuildable caches (youtube pages, pictures, details)
+cache/
+
+# npm packages (bun install restores them)
+node_modules/
+
+# built from src/ (see the README)
+bin/readmd
