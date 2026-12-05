@@ -67,7 +67,7 @@ The bar modules (mangobar) for `pomodoro`, `caffeine` and `nightlight` call
 
 | Command              | What it does |
 |----------------------|--------------|
-| `dotfiles`           | back up, restore, audit and revert dotfiles (spec: [docs/dotfiles.md](./docs/dotfiles.md)). `backup --unsecure` runs without asking, for cron: a crontab line runs it every 12 hours (`0 */12 * * *`, output in `~/.local/state/dot-sync/cron.log`); whatever a run deletes or overwrites in the backup stays in its history entry (`dotfiles history`, the last 99 runs that changed something) |
+| `dotfiles`           | back up, restore, audit and revert dotfiles (spec: [docs/dotfiles.md](./docs/dotfiles.md)). `backup --unsecure` runs without asking, for cron: a crontab line runs it every 12 hours (`0 */12 * * *`, output in `~/.local/state/dot-sync/cron.log`); whatever a run deletes or overwrites in the backup stays in its history entry (`dotfiles history`, the last 99 runs that changed something). A second crontab line commits any changes to this repo on the same schedule ("auto: DATE"; local only, never pushed) |
 | `wallpaper`          | set the wallpaper (optionally from a file) |
 | `mango-watcher`      | started by mango: refreshes mangobar on window, focus, network and VPN changes; notifies when the network connects, is switched off or drops, when the VPN connects, disconnects or switches city, when the charger is plugged in or out, once past 90% charging, and at 20%, 10% and 5% battery (critical) |
 | `shortcuts`          | generate shell/file-manager folder shortcuts from [data/shortcuts](./data/shortcuts) |
