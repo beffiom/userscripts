@@ -26,7 +26,7 @@ joelchrono's blog:::joelchrono:::https://joelchrono.xyz/feed.xml:::en
 John Gerace's Writings:::John Gerace:::https://www.johngerace.com/feed.xml:::en
 jvns:::Julia Evans:::https://jvns.ca/atom.xml:::en
 lagomorph:::Alex Spezowka:::https://lagomor.ph/posts/index.xml:::en
-levels.io:::Pieter Levels:::https://levels.io/rss:::en
+levels.io:::Pieter Levels:::https://levels.io/rss/longform:::en
 Luke Smith's Writings:::Luke Smith:::https://lukesmith.xyz/index.xml:::en
 Medial Toys:::Makuraryu:::https://medialtoys.substack.com/feed:::en
 Melting Asphalt:::Kevin Simler:::https://meltingasphalt.com/feed/:::en
